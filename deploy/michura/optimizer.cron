@@ -1,0 +1,1 @@
+*/10 * * * * /opt/bin/vpn-optimize.sh # vpn-optimizer

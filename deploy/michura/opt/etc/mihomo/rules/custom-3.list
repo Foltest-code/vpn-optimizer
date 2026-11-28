@@ -1,0 +1,8 @@
+DOMAIN-SUFFIX,argotunnel.com
+DOMAIN-SUFFIX,cloudflare.com
+DOMAIN-SUFFIX,render.com
+DOMAIN-SUFFIX,apple.com
+DOMAIN-SUFFIX,paulsmith.com
+DOMAIN-SUFFIX,gucci.com
+DST-PORT,5432
+DST-PORT,7844

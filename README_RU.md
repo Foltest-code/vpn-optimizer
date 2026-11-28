@@ -11,4 +11,4 @@ VPN Optimizer выбирает сервер из существующей под
 
 В Telegram доступны `/speed`, `/speedcache`, `/recheck` и `/switch`. Исключениями управляют `/exclude`, `/excluded`, `/restore N` и `/restoreall`. Для доменов есть `/list`, `/check` и `/del`. Чтобы добавить домен, отправьте его или URL сообщением боту.
 
-[Установка](INSTALL_RU.md) · [Изменения](CHANGES_RU.md) · [Лицензия MIT](LICENSE)
+[Установка и восстановление USB](INSTALL_RU.md#установка-с-нуля-и-восстановление-usb) · [Миграция Home](INSTALL_RU.md#миграция-home) · [Изменения](CHANGES_RU.md) · [Лицензия MIT](LICENSE)

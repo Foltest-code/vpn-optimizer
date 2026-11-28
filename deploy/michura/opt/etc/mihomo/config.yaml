@@ -1,0 +1,148 @@
+find-process-mode: off # снижает нагрузку на роутер
+listeners:
+  - name: optimizer-work
+    type: mixed
+    listen: 127.0.0.1
+    port: 17890
+    proxy: XEOVO
+  - name: optimizer-test
+    type: mixed
+    listen: 127.0.0.1
+    port: 17891
+    proxy: TEST
+  - name: tproxy
+    type: tproxy
+    port: 1181
+    udp: true
+  - name: redir
+    type: redir
+    port: 1182
+mode: rule
+log-level: warning
+allow-lan: false
+bind-address: 127.0.0.1
+external-controller: 127.0.0.1:19090
+profile:
+  store-selected: true
+proxy-providers:
+  xeovo:
+    type: http
+    path: ./providers/xeovo.yaml
+    proxy: DIRECT
+    health-check:
+      enable: false
+    url: REPLACE_WITH_XEOVO_SUBSCRIPTION_URL
+proxy-groups:
+  - name: TEST
+    type: select
+    use:
+      - xeovo
+  - name: XEOVO
+    type: select
+    use:
+      - xeovo
+rules:
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+  - IP-CIDR,169.254.0.0/16,DIRECT,no-resolve
+  - IP-CIDR6,::1/128,DIRECT,no-resolve
+  - IP-CIDR6,fc00::/7,DIRECT,no-resolve
+  - IP-CIDR6,fe80::/10,DIRECT,no-resolve
+  - DOMAIN-SUFFIX,local,DIRECT
+  - DOMAIN-SUFFIX,lan,DIRECT
+  - RULE-SET,telegram,XEOVO
+  - RULE-SET,youtube,XEOVO
+  - RULE-SET,openai,XEOVO
+  - RULE-SET,rkn,XEOVO
+  - RULE-SET,unavailable-in-russia,XEOVO
+  - RULE-SET,instagram,XEOVO
+  - RULE-SET,discord-full,XEOVO
+  - RULE-SET,custom-1,XEOVO
+  - RULE-SET,custom-2,DIRECT
+  - RULE-SET,custom-3,XEOVO
+  - RULE-SET,custom-4,XEOVO
+  - RULE-SET,whatsapp,XEOVO
+  - RULE-SET,optimizer-domains,XEOVO
+  - MATCH,DIRECT
+secret: REPLACE_WITH_MIHOMO_SECRET
+sniffer:
+  enable: true
+  force-dns-mapping: true
+  parse-pure-ip: true
+  override-destination: false
+  sniff:
+    HTTP:
+      ports: [80, 8080-8880]
+      override-destination: true
+    TLS:
+      ports: [443, 8443]
+    QUIC:
+      ports: [443, 8443]
+rule-providers:
+  optimizer-domains:
+    type: file
+    behavior: classical
+    format: yaml
+    path: ./rules/optimizer-domains.yaml
+  telegram:
+    type: file
+    behavior: classical
+    format: text
+    path: ./rules/telegram.list
+  youtube:
+    type: file
+    behavior: classical
+    format: text
+    path: ./rules/youtube.list
+  openai:
+    type: file
+    behavior: classical
+    format: text
+    path: ./rules/openai.list
+  rkn:
+    type: file
+    behavior: classical
+    format: text
+    path: ./rules/rkn.list
+  unavailable-in-russia:
+    type: file
+    behavior: classical
+    format: text
+    path: ./rules/unavailable-in-russia.list
+  instagram:
+    type: file
+    behavior: classical
+    format: text
+    path: ./rules/instagram.list
+  discord-full:
+    type: file
+    behavior: classical
+    format: text
+    path: ./rules/discord-full.list
+  custom-1:
+    type: file
+    behavior: classical
+    format: text
+    path: ./rules/custom-1.list
+  custom-2:
+    type: file
+    behavior: classical
+    format: text
+    path: ./rules/custom-2.list
+  custom-3:
+    type: file
+    behavior: classical
+    format: text
+    path: ./rules/custom-3.list
+  custom-4:
+    type: file
+    behavior: classical
+    format: text
+    path: ./rules/custom-4.list
+  whatsapp:
+    type: file
+    behavior: classical
+    format: text
+    path: ./rules/whatsapp.list

@@ -1,0 +1,28 @@
+Platform: Netcraze Hopper 4G+ NC-2312
+KeeneticOS: 5.01.C.6.0-1
+Kernel: Linux 4.9-ndm-5 aarch64
+Mihomo Meta v1.19.34 linux arm64 with go1.26.11 Wed Nov 11 06:48:46 UTC 2026
+XKeen: selected core mihomo; S05xkeen executable yes
+
+Selected Entware package versions:
+busybox - 1.38.0-5
+ca-bundle - 20260816-2
+conntrack - 1.4.8-1
+coreutils-nohup - 9.11-1
+curl - 8.23.0-1
+dropbear - 2026.94-4a
+entware-release - 2026.11-1
+ip-full - 4.4.0-11
+ipset - 7.24-1
+iptables - 1.4.21-6
+jq - 1.8.2-1
+libopenssl - 3.5.9-3
+opkg - 2025.11.05~80503d94-1
+opt-ndmsv2 - 1.0-17
+python3 - 3.14.7-2
+python3-base - 3.14.7-2
+python3-light - 3.14.7-2
+python3-openssl - 3.14.7-2
+python3-urllib - 3.14.7-2
+tar - 1.35-2
+xkeen - 2.1
