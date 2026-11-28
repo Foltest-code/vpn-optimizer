@@ -1,12 +1,11 @@
-import ast
 import contextlib
-import copy
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
 import runpy
+import re
 import subprocess
 import sys
 import types
@@ -18,7 +17,10 @@ import test_v25 as baseline
 
 class ReleaseTests(baseline.Fixture, unittest.TestCase):
     def module(self):
-        spec = importlib.util.spec_from_file_location('audit_common', baseline.SOURCES/'lib/vpn-optimizer/common.py')
+        source = (baseline.SOURCES/'lib/vpn-optimizer/common.py').read_text()
+        audit = self.base/'audit_common.py'
+        audit.write_text(source.replace('r"/opt/etc/mihomo/rules/', 'r"'+re.escape(str(self.rule_file.parent))+'/'))
+        spec = importlib.util.spec_from_file_location('audit_common', audit)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         return module
@@ -65,7 +67,7 @@ print(epoch if sys.argv[1]=='+%s' else time.strftime(sys.argv[1][1:],time.localt
         marker=self.base/'should-not-exist'
         for value in ('$(touch '+str(marker)+')', '`touch '+str(marker)+'`', 'x;touch '+str(marker), '"quoted"'):
             self.conf.write_text(original)
-            self.set_config(SUB_ID=value)
+            self.set_config(PROVIDER=value)
             for script in ('vpn-optimize.sh','vpn-watchdog.sh','vpn-delay-scan.sh'):
                 result=subprocess.run([str(self.opt/'bin'/script)],env=self.env,capture_output=True,text=True)
                 self.assertNotEqual(result.returncode,0)
@@ -90,14 +92,14 @@ print(epoch if sys.argv[1]=='+%s' else time.strftime(sys.argv[1][1:],time.localt
 
     def test_config_rejects_duplicates_missing_empty_unknown_and_bad_formats(self):
         original=self.conf.read_text()
-        cases=[original+'SUB_ID=duplicate\n', original+'UNKNOWN_KEY=abc\n',
-               original.replace('SUB_ID=testing\n',''),original.replace('SUB_ID=testing','SUB_ID='),
-               original.replace('SUB_ID=testing','SUB_ID=REPLACE_VALUE')]
+        cases=[original+'PROVIDER=duplicate\n', original+'UNKNOWN_KEY=abc\n',
+               original.replace('PROVIDER=testing\n',''),original.replace('PROVIDER=testing','PROVIDER='),
+               original.replace('PROVIDER=testing','PROVIDER=REPLACE_VALUE')]
         for content in cases:
             self.conf.write_text(content)
             with self.assertRaises(ValueError):self.config()
-        for key,value in [('AWGM_URL','http://user:private@localhost:2222'),
-                          ('PROXY_URL','http://localhost:123/path'),('CLASH_URL','http://localhost:99999'),
+        for key,value in [('MIHOMO_URL','http://user:private@localhost:2222'),
+                          ('PROXY_URL','http://localhost:123/path'),('TEST_PROXY_URL','http://127.0.0.1:99999'),
                           ('SELECTOR','tag with spaces'),('TG_ALLOWED_IDS','0'),('TG_ALLOWED_IDS','1,,2'),
                           ('TG_BOT_TOKEN','not-a-token'),('NIGHT_HOUR','24'),('NIGHT_HOUR','3'),
                           ('NIGHT_TZ','Europe/Unknown'),('NIGHT_TZ',''),('NIGHT_TZ','UTC-3;echo')]:
@@ -119,6 +121,8 @@ print(epoch if sys.argv[1]=='+%s' else time.strftime(sys.argv[1][1:],time.localt
         self.assertNotIn('TG_',result.stdout)
         self.assertNotIn('synthetic_test_token',result.stdout+result.stderr)
         self.assertNotIn('123,456',result.stdout+result.stderr)
+        self.assertNotIn('MIHOMO_SECRET',result.stdout)
+        self.assertNotIn('synthetic_mihomo_secret',result.stdout+result.stderr)
 
     def test_night_legacy_gate_and_existing_date(self):
         # 2026-01-02 00:00 UTC = 03:00 Moscow.
@@ -153,7 +157,7 @@ print(epoch if sys.argv[1]=='+%s' else time.strftime(sys.argv[1][1:],time.localt
         self.set_config(NIGHT_HOUR='00',NIGHT_TZ='UTC0')
         result=self.run_optimizer()
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
-        self.assertEqual(self.state()['mode'],'tproxy')
+        self.assertFalse(any('/router/' in call or '/configs' in call for call in self.state()['calls']))
         self.assertEqual(self.state()['current'],'b')
         self.assertEqual((self.cache.parent/'nightly-last-date').read_text().split(),['2026-01-02','1767312000','UTC0'])
         self.assertIn('+0000', (self.cache.parent/'speed-cache.meta').read_text())
@@ -183,47 +187,38 @@ print(epoch if sys.argv[1]=='+%s' else time.strftime(sys.argv[1][1:],time.localt
 
     def test_failed_night_keeps_retry_and_does_not_mark_success(self):
         self.clock(1767312000)
-        self.set_state(mode_off_fail=True)
+        self.set_state(refresh_fail=True)
         result=self.run_optimizer()
         self.assertNotEqual(result.returncode,0)
         self.assertFalse((self.cache.parent/'nightly-last-date').exists())
         self.assertEqual((self.cache.parent/'nightly-retry').read_text().strip(),'1767312000')
-        self.assertEqual(self.state()['mode'],'tproxy')
+        self.assertFalse(any('/router/' in call or '/configs' in call for call in self.state()['calls']))
 
     def test_ruleset_rejects_unknown_structure_without_writes(self):
         bot=self.bot()
-        valid={'tag':'test','type':'inline','rules':[{'domain_suffix':['example.org']}]}
-        bad=[[],[valid,valid],[dict(valid,type='remote')],
-             [dict(valid,rules=[{'ip_cidr':['127.0.0.1/32']}])],
-             [dict(valid,rules=[{'domain_suffix':['example.org'],'network':'tcp'}])],
-             [dict(valid,rules=[{'domain_suffix':'example.org'}])],
-             [dict(valid,rules=[{'domain_suffix':[123]}])], {'rules':[]}]
-        for response in bad:
-            calls=[]
-            def api(path,payload=None):
-                calls.append((path,payload));return response
-            bot['awg_request']=api
-            with self.assertRaises(ValueError):bot['set_domains'](['example.net'])
-            self.assertEqual([path for path,_ in calls],['/rulesets/list'])
-        self.assertEqual(self.module().validate_ruleset([dict(valid,rules=[])],'test'),[])
-        self.assertEqual(self.module().validate_ruleset([dict(valid,materialized_srs={'generated':True},future_metadata=42)],'test'),['example.org'])
+        bad=['rules: []\n', 'payload: null\n', 'payload:\n  - IP-CIDR,127.0.0.1/32\n',
+             'payload:\n  - DOMAIN-SUFFIX,example.org,no-resolve\n', 'payload:\n  - DOMAIN-SUFFIX,bad\n']
+        for raw in bad:
+            self.rule_file.write_text(raw)
+            with self.assertRaises(ValueError):
+                bot['set_domains'](['example.net'])
+            self.assertEqual(self.rule_file.read_text(),raw)
+            self.assertNotIn('/providers/rules/test', self.state()['calls'])
 
     def test_ruleset_add_delete_and_changed_snapshot(self):
-        bot=self.bot();calls=[]
-        current={'tag':'test','type':'inline','rules':[{'domain_suffix':['example.org']}]}
-        def api(path,payload=None):
-            calls.append((path,payload))
-            if payload is None:return [copy.deepcopy(current),{'tag':'other','rules':[{'ip_cidr':['192.0.2.0/24']}]}]
-            current.update(payload['ruleSet'])
-        bot['awg_request']=api
+        bot=self.bot()
+        self.rule_file.write_text('payload:\n  - DOMAIN-SUFFIX,example.org\n')
         bot['set_domains'](['example.org','example.net'],expected=['example.org'])
-        self.assertEqual(calls[-1][1]['tag'],'test')
         self.assertEqual(bot['get_domains'](),['example.net','example.org'])
+        self.assertIn('  - DOMAIN-SUFFIX,example.net\n',self.rule_file.read_text())
         bot['set_domains']([],expected=['example.net','example.org'])
-        self.assertEqual(current['rules'],[])
-        calls.clear()
-        with self.assertRaises(ValueError):bot['set_domains'](['example.com'],expected=['stale.example'])
-        self.assertFalse(any(payload is not None for _,payload in calls))
+        self.assertEqual(self.rule_file.read_text(),'payload: []\n')
+        with self.assertRaises(ValueError):
+            bot['set_domains'](['example.com'],expected=['stale.example'])
+        self.set_state(rule_reload_fail=True)
+        with self.assertRaises(RuntimeError):
+            bot['set_domains'](['example.com'],expected=[])
+        self.assertEqual(self.rule_file.read_text(),'payload: []\n')
 
     def test_telegram_auth_and_dynamic_help(self):
         self.set_config(NIGHT_HOUR='07',NIGHT_TZ='LOCAL')
@@ -266,10 +261,10 @@ print(epoch if sys.argv[1]=='+%s' else time.strftime(sys.argv[1][1:],time.localt
 
     def test_api_and_notification_errors_hide_response_url_and_user_id(self):
         bot=self.bot();secret='PRIVATE_RESPONSE_SENTINEL'
-        with patch.object(bot['urllib'].request,'urlopen',side_effect=RuntimeError(secret)):
-            for name in ('awg_request','awgm_request'):
-                with self.assertRaises(RuntimeError) as caught:bot[name]('/unused')
-                self.assertNotIn(secret,str(caught.exception))
+        with self.assertRaises(RuntimeError) as caught:
+            bot['MIHOMO'].request('/unused')
+        self.assertNotIn('PRIVATE_API_SENTINEL',str(caught.exception))
+        self.assertNotIn(bot['CONFIG']['MIHOMO_URL'],str(caught.exception))
         bot['send_message']=lambda *a,**kw:(_ for _ in ()).throw(RuntimeError(secret))
         output=io.StringIO()
         with contextlib.redirect_stdout(output):bot['notify_allowed_users']('test')
@@ -287,10 +282,31 @@ print(epoch if sys.argv[1]=='+%s' else time.strftime(sys.argv[1][1:],time.localt
 
     def test_preflight_selector_validation(self):
         namespace=runpy.run_path(str(baseline.SOURCES/'tools/preflight.py'),run_name='preflight_test')
-        validate=namespace['check_selector']
-        validate({'now':'a','all':['a']},[{'id':'testing','memberTags':['a','b']}],'testing')
-        for selected in ({'now':'a','all':['wrong']},{'now':'a','all':['a bad']},{'now':'missing','all':['a']}):
-            with self.assertRaises(ValueError):validate(selected,[{'id':'testing','memberTags':['a']}],'testing')
+        validate=namespace['check_selectors']
+        name='🇳🇱 узел / ? # %'
+        group={'type':'Selector','now':name,'all':[name]}
+        api=types.SimpleNamespace(provider=lambda: {name:'Vless'}, selector=lambda **kw: group)
+        validate(api)
+        for changes in ({'all':['wrong']},{'now':'missing'},{'all':[]}):
+            api.selector=lambda **kw: dict(group,**changes)
+            with self.assertRaises(ValueError):
+                validate(api)
+
+    def test_mihomo_special_name_delay_selection_and_exclusion(self):
+        bot=self.bot()
+        api=bot['MIHOMO']
+        name='🇳🇱 узел / ? # %'
+        self.set_state(members=['a',name])
+        identifier=bot['server_id'](name)
+        self.assertEqual(len(identifier.split()),1)
+        self.assertEqual(api.delay(identifier),100)
+        api.select(identifier,test=True)
+        self.assertEqual(api.current(test=True),identifier)
+        self.assertEqual(api.current(),'na')
+        bot['update_excluded']('exclude',[identifier])
+        self.assertEqual(api.members(),[('na','Vless')])
+        bot['update_excluded']('restore',[identifier])
+        self.assertIn((identifier,'Vless'),api.members())
 
 
 if __name__=='__main__':

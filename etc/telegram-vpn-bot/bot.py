@@ -1,9 +1,10 @@
 #!/opt/bin/python3
-# VPN Optimizer Telegram bot v2.5.1
+# VPN Optimizer Telegram bot v3.0
 
 import html
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -18,18 +19,17 @@ CONFIG_FILE = "/opt/etc/vpn-optimizer.conf"
 
 
 sys.path.insert(0, "/opt/lib/vpn-optimizer")
-from common import load_config, validate_ruleset
+from common import load_config
+from mihomo import Mihomo, excluded_names, read_domains, server_id, server_name, update_excluded, write_domains
 
 try:
     CONFIG = load_config(CONFIG_FILE)
 except ValueError as error:
     print("VPN Optimizer: " + str(error), file=sys.stderr)
     sys.exit(1)
-RULESET_TAG = CONFIG["RULESET_TAG"]
-AWGM_BASE = CONFIG["AWGM_URL"]
-AWG_BASE = AWGM_BASE + "/api/singbox/router"
+RULESET_PATH = Path(CONFIG["RULESET_PATH"])
+MIHOMO = Mihomo(CONFIG)
 TG_PROXY = CONFIG["PROXY_URL"]
-SUB_ID = CONFIG["SUB_ID"]
 WATCHDOG_SCRIPT = "/opt/bin/vpn-watchdog.sh"
 OPTIMIZER_SCRIPT = "/opt/bin/vpn-optimize.sh"
 
@@ -39,7 +39,10 @@ SPEED_META = SPEED_DIR + "/speed-cache.meta"
 SPEED_FAILURES = SPEED_DIR + "/speed-failures.tsv"
 
 
-TOKEN = CONFIG["TG_BOT_TOKEN"]
+TOKEN = CONFIG.get("TG_BOT_TOKEN")
+if not TOKEN:
+    print("VPN Optimizer: Telegram credentials are missing", file=sys.stderr)
+    sys.exit(1)
 try:
     ALLOWED_USERS = {int(x.strip()) for x in CONFIG["TG_ALLOWED_IDS"].split(",")}
     if not ALLOWED_USERS or any(user <= 0 for user in ALLOWED_USERS):
@@ -118,122 +121,20 @@ def notify_allowed_users(text):
     return ok
 
 
-def awg_request(path, payload=None):
-    url = AWG_BASE + path
-
-    if payload is None:
-        request = urllib.request.Request(url, method="GET")
-    else:
-        body = json.dumps(payload).encode("utf-8")
-
-        request = urllib.request.Request(
-            url,
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-
-    try:
-        with urllib.request.urlopen(request, timeout=10) as response:
-            result = json.loads(response.read().decode("utf-8"))
-    except Exception as error:
-        raise RuntimeError(f"AWG transport error ({type(error).__name__})") from None
-
-    if not isinstance(result, dict) or not result.get("success"):
-        raise RuntimeError("AWG API request failed; response omitted")
-
-    return result.get("data")
-
-
-def awgm_request(path, payload=None, timeout=180):
-    url = AWGM_BASE + path
-
-    if payload is None:
-        request = urllib.request.Request(url, method="GET")
-    else:
-        body = json.dumps(payload).encode("utf-8")
-        request = urllib.request.Request(
-            url,
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            result = json.loads(response.read().decode("utf-8"))
-    except Exception as error:
-        raise RuntimeError(f"AWGM transport error ({type(error).__name__})") from None
-
-    if not isinstance(result, dict) or not result.get("success"):
-        raise RuntimeError("AWGM API request failed; response omitted")
-
-    return result.get("data")
-
-
-def find_subscription(value):
-    if isinstance(value, dict):
-        if value.get("id") == SUB_ID:
-            return value
-
-        for item in value.values():
-            found = find_subscription(item)
-            if found is not None:
-                return found
-
-    elif isinstance(value, list):
-        for item in value:
-            found = find_subscription(item)
-            if found is not None:
-                return found
-
-    return None
-
-
-def get_subscription():
-    data = awgm_request("/api/singbox/subscriptions", timeout=30)
-    sub = find_subscription(data)
-
-    if sub is None:
-        raise RuntimeError("настроенная VPN-подписка не найдена")
-
-    return sub
+def get_members():
+    return {server_id(name): {"tag": server_id(name), "label": name, "protocol": protocol}
+            for name, protocol in MIHOMO.provider().items()}
 
 
 def get_active_member():
-    query = urllib.parse.quote(SUB_ID, safe="")
+    return MIHOMO.current()
 
+
+def display_id(identifier):
     try:
-        data = awgm_request(
-            f"/api/singbox/subscriptions/active-now?id={query}",
-            timeout=15,
-        )
-
-        if isinstance(data, dict):
-            tag = (data.get("now") or "").strip()
-
-            if tag:
-                return tag
-    except Exception:
-        pass
-
-    return (get_subscription().get("activeMember") or "").strip()
-
-
-def member_map(subscription):
-    result = {}
-
-    for key in ("members", "excludedMembers", "filteredMembers"):
-        for member in subscription.get(key) or []:
-            if not isinstance(member, dict):
-                continue
-
-            tag = member.get("tag")
-
-            if tag:
-                result[tag] = member
-
-    return result
+        return server_name(identifier)
+    except ValueError:
+        return identifier
 
 
 def protocol_name(value):
@@ -251,13 +152,13 @@ def protocol_name(value):
 
 def format_member(member, fallback_tag=""):
     if not isinstance(member, dict):
-        return fallback_tag or "неизвестный сервер"
+        return display_id(fallback_tag) or "неизвестный сервер"
 
     label = (member.get("label") or "").strip()
     tag = (member.get("tag") or fallback_tag or "").strip()
     protocol = protocol_name(member.get("protocol"))
 
-    name = label or tag or "неизвестный сервер"
+    name = label or display_id(tag) or "неизвестный сервер"
 
     if protocol:
         return f"{name} / {protocol}"
@@ -265,42 +166,18 @@ def format_member(member, fallback_tag=""):
     return name
 
 
-def describe_tag(tag, subscription=None):
+def describe_tag(tag, members=None):
     if not tag:
         return "неизвестный сервер"
-
-    if subscription is None:
-        subscription = get_subscription()
-
-    member = member_map(subscription).get(tag)
-
-    if member is None:
-        return tag
-
-    return format_member(member, tag)
+    if members is None:
+        members = get_members()
+    return format_member(members.get(tag), tag)
 
 
-def get_excluded_entries(subscription=None):
-    if subscription is None:
-        subscription = get_subscription()
-
-    tags = list(subscription.get("excludedTags") or [])
-    members = member_map(subscription)
-
-    return [
-        (tag, members.get(tag, {"tag": tag}))
-        for tag in tags
-    ]
-
-
-def subscription_action(path, member_tags):
-    query = urllib.parse.quote(SUB_ID, safe="")
-
-    return awgm_request(
-        f"/api/singbox/subscriptions/members/{path}?id={query}",
-        {"memberTags": list(member_tags)},
-        timeout=180,
-    )
+def get_excluded_entries():
+    members = get_members()
+    return [(server_id(name), members.get(server_id(name), {"label": name}))
+            for name in excluded_names()]
 
 
 def run_reselect():
@@ -406,14 +283,14 @@ def handle_switch_cached(chat_id):
             "missing-members": "Не удалось получить список серверов подписки.",
             "no-alternatives": "В сохранённой статистике нет подходящих альтернатив.",
             "no-working-alternative": "Подтверждённой альтернативы нет. Исходный сервер восстановлен.",
-            "rollback-failed": "Не удалось подтвердить возврат исходного сервера. Требуется ручная проверка в AWGM.",
+            "rollback-failed": "Не удалось подтвердить возврат исходного сервера. Требуется ручная проверка в Mihomo.",
         }
         reason = line.split("|", 1)[1] if "|" in line else ""
-        send_message(chat_id, "VPN Optimizer — /switch: " + reasons.get(reason, "Переключение завершилось с ошибкой. Проверь AWGM."))
+        send_message(chat_id, "VPN Optimizer — /switch: " + reasons.get(reason, "Переключение завершилось с ошибкой. Проверь Mihomo."))
         return
     parts = line.split("|", 4)
     if len(parts) != 5 or parts[0] != "SWITCH_CACHED_OK":
-        send_message(chat_id, "VPN Optimizer — /switch: неожиданный ответ watchdog. Проверь AWGM.")
+        send_message(chat_id, "VPN Optimizer — /switch: неожиданный ответ watchdog. Проверь Mihomo.")
         return
     _, old_tag, new_tag, speed, speed_class = parts
     try:
@@ -435,32 +312,11 @@ def handle_switch_cached(chat_id):
 
 
 def get_domains():
-    return validate_ruleset(awg_request("/rulesets/list"), RULESET_TAG)
+    return read_domains(RULESET_PATH)
 
 
 def set_domains(domains, expected=None):
-    current = get_domains()  # Always validate immediately before writing.
-    if expected is not None and current != expected:
-        raise ValueError("VPN-список изменился; повтори команду")
-    domains = sorted(set(x.lower() for x in domains))
-
-    rules = []
-
-    if domains:
-        rules.append({
-            "domain_suffix": domains
-        })
-
-    payload = {
-        "tag": RULESET_TAG,
-        "ruleSet": {
-            "tag": RULESET_TAG,
-            "type": "inline",
-            "rules": rules,
-        }
-    }
-
-    awg_request("/rulesets/update", payload)
+    write_domains(RULESET_PATH, MIHOMO, domains, expected)
 
 
 def normalize_domain(value):
@@ -575,7 +431,7 @@ def short_member_name(member, tag):
     label = clean_table_name((member or {}).get("label") or "")
     protocol = protocol_name((member or {}).get("protocol"))
 
-    name = label or tag
+    name = label or display_id(tag)
 
     if protocol:
         if protocol.lower() not in name.lower():
@@ -607,8 +463,7 @@ def speedcache_report_html(title="VPN Optimizer — speed-cache"):
     )
 
     try:
-        sub = get_subscription()
-        members = member_map(sub)
+        members = get_members()
     except Exception:
         members = {}
 
@@ -642,8 +497,6 @@ def speedcache_report_html(title="VPN Optimizer — speed-cache"):
 
     subscription_total = meta.get("subscription_total", delay_total)
     refresh = meta.get("refresh", "?")
-    router_restored = meta.get("router_restored", "?")
-    router_mode = meta.get("router_mode", "?")
 
     run_kind = meta.get("run_kind", "nightly")
 
@@ -654,11 +507,7 @@ def speedcache_report_html(title="VPN Optimizer — speed-cache"):
     else:
         refresh_text = refresh
 
-    routing_text = (
-        f"{router_mode} восстановлен"
-        if router_restored == "ok"
-        else str(router_restored)
-    )
+    routing_text = "без изменений" if meta.get("routing") == "unchanged" else "—"
 
     summary = [
         f"<b>{html.escape(title)}</b>",
@@ -853,7 +702,7 @@ def handle_restore(chat_id, argument):
     tag, member = entries[index - 1]
     description = format_member(member, tag)
 
-    subscription_action("restore", [tag])
+    update_excluded("restore", [tag])
     return_code, output = run_reselect()
 
     current = get_active_member()
@@ -862,14 +711,14 @@ def handle_restore(chat_id, argument):
     if return_code == 0:
         send_message(
             chat_id,
-            f"Возвращён в подписку:\n{description}\n\n"
+            f"Возвращён в автовыбор:\n{description}\n\n"
             f"Текущий сервер:\n{current_description}"
         )
     else:
         detail = output.splitlines()[-1] if output else "неизвестная ошибка"
         send_message(
             chat_id,
-            f"Возвращён в подписку:\n{description}\n\n"
+            f"Возвращён в автовыбор:\n{description}\n\n"
             f"Автовыбор завершился с ошибкой: {detail}"
         )
 
@@ -884,7 +733,7 @@ def handle_restore_all(chat_id):
     tags = [tag for tag, _ in entries]
     count = len(tags)
 
-    subscription_action("restore", tags)
+    update_excluded("restore", tags)
     return_code, output = run_reselect()
 
     current = get_active_member()
@@ -906,7 +755,7 @@ def handle_restore_all(chat_id):
 
 
 def handle_exclude_current():
-    before = get_subscription()
+    before = get_members()
     current = get_active_member()
 
     if not current:
@@ -914,11 +763,11 @@ def handle_exclude_current():
 
     old_description = describe_tag(current, before)
 
-    subscription_action("exclude", [current])
+    update_excluded("exclude", [current])
 
     return_code, output = run_reselect()
 
-    after = get_subscription()
+    after = get_members()
     new_current = get_active_member()
     new_description = describe_tag(new_current, after)
 
@@ -943,11 +792,11 @@ def handle_exclude_current():
 
 
 def notify_subscription_refresh():
-    sub = get_subscription()
+    sub = get_members()
 
-    label = (sub.get("label") or "VPN Optimizer").strip()
-    members = len(sub.get("memberTags") or [])
-    excluded = len(sub.get("excludedTags") or [])
+    label = "VPN Optimizer"
+    members = len(sub)
+    excluded = len(excluded_names())
 
     notify_allowed_users(
         f"{label}: подписка обновлена\n"
@@ -960,7 +809,7 @@ def notify_server_switch(old_tag, new_tag, reason, delay="unknown", protocol="")
     if not new_tag or old_tag == new_tag:
         return
 
-    sub = get_subscription()
+    sub = get_members()
 
     old_description = describe_tag(old_tag, sub)
     new_description = describe_tag(new_tag, sub)
@@ -1228,7 +1077,7 @@ def main():
                     if sender_id in ALLOWED_USERS:
                         send_message(
                             chat_id,
-                            f"Ошибка AWG/бота ({type(error).__name__}). Проверь локальные API и настройки."
+                            f"Ошибка Mihomo/бота ({type(error).__name__}). Проверь локальные API и настройки."
                         )
 
         except Exception as error:

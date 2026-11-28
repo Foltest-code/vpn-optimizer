@@ -1,54 +1,27 @@
 #!/opt/bin/python3
 """Read-only checks for this installation layout; no switching or refresh."""
 import argparse
-import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
-import urllib.parse
-import urllib.request
 
 sys.dont_write_bytecode = True
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib/vpn-optimizer"))
-from common import CONFIG_FILE, load_config, valid_tag, validate_ruleset
+here = Path(__file__).resolve().parent
+sys.path.insert(0, str(here if (here / "mihomo.py").is_file() else here.parent / "lib/vpn-optimizer"))
+from common import CONFIG_FILE, load_config
+from mihomo import Mihomo, read_domains
 
 
-def get_json(opener, url):
-    with opener.open(url, timeout=10) as response:
-        return json.load(response)
-
-
-def api_data(opener, url):
-    result = get_json(opener, url)
-    if not isinstance(result, dict) or result.get("success") is not True:
-        raise ValueError("API returned an unsuccessful response")
-    return result.get("data")
-
-
-def find_subscriptions(value, sub_id):
-    if isinstance(value, dict):
-        if value.get("id") == sub_id:
-            yield value
-        for child in value.values():
-            yield from find_subscriptions(child, sub_id)
-    elif isinstance(value, list):
-        for child in value:
-            yield from find_subscriptions(child, sub_id)
-
-
-def check_selector(selector, subscriptions, sub_id):
-    matches = list(find_subscriptions(subscriptions, sub_id))
-    if len(matches) != 1 or not isinstance(selector, dict):
-        raise ValueError("Subscription or selector is missing/ambiguous")
-    members = selector.get("all")
-    tags = matches[0].get("memberTags")
-    if (not isinstance(members, list) or not members or not isinstance(tags, list)
-            or any(not valid_tag(tag) for tag in members + tags)
-            or selector.get("now") not in members or not set(members).issubset(tags)):
-        raise ValueError("Unsupported selector/memberTags format or subscription mismatch")
+def check_selectors(api):
+    nodes = api.provider()
+    work = api.selector()
+    test = api.selector(test=True)
+    for group in (work, test):
+        if not group["all"] or group["now"] not in group["all"] or set(group["all"]) != set(nodes):
+            raise ValueError("Selector membership differs from the configured proxy provider")
 
 
 def main(argv=None):
@@ -86,10 +59,9 @@ def main(argv=None):
                         "mkdir", "rmdir", "mktemp", "touch", "cat", "mv", "rm", "sleep", "nohup", "pidof"):
             if not shutil.which(command):
                 raise ValueError("Missing command: " + command)
-        if not shutil.which("sing-box") and subprocess.run(
-                ["pidof", "sing-box"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
-            raise ValueError("sing-box is neither in PATH nor running")
-    check("Entware, Python, sing-box, системные утилиты и каталоги", components)
+        if not Path("/opt/sbin/mihomo").is_file():
+            raise ValueError("Mihomo is missing")
+    check("Entware, Python, Mihomo, системные утилиты и каталоги", components)
 
     def clock():
         env = os.environ.copy()
@@ -109,37 +81,24 @@ def main(argv=None):
             raise ValueError("System date does not support this timezone")
     check("команда date с выбранным часовым поясом", clock)
 
-    direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    awgm = config["AWGM_URL"]
+    api = Mihomo(config)
+    check("обе группы Mihomo используют заданную подписку", lambda: check_selectors(api))
 
-    def selector():
-        data = api_data(direct, awgm + "/api/singbox/subscriptions")
-        url = config["CLASH_URL"] + "/proxies/" + urllib.parse.quote(config["SELECTOR"], safe="")
-        with direct.open(url, timeout=10) as response:
-            raw = response.read()
-        selected = json.loads(raw)
-        check_selector(selected, data, config["SUB_ID"])
-        # Verify the actual shell parser, without changing the response format.
-        parsed = subprocess.run(["/bin/sh", "-c", r'''sed -n 's/.*"all":[[:space:]]*\[\([^]]*\)\].*/\1/p' | tr ',' '\n' | sed 's/[[:space:]"]//g' '''],
-                                input=raw, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
-        if parsed.returncode or parsed.stdout.decode().split() != selected["all"]:
-            raise ValueError("Clash response is incompatible with the shell parser")
-        settings = api_data(direct, awgm + "/api/singbox/router/settings")
-        if (not isinstance(settings, dict) or type(settings.get("enabled")) is not bool
-                or (settings["enabled"] and not isinstance(settings.get("routingMode"), str))):
-            raise ValueError("Unsupported routing settings response")
-    check("AWG Manager, Clash, подписка и selector", selector)
-    check("выделенный inline rule-set только с domain_suffix", lambda: validate_ruleset(
-        api_data(direct, awgm + "/api/singbox/router/rulesets/list"), config["RULESET_TAG"]))
+    def rules():
+        api.check_rule_provider()
+        read_domains(Path(config["RULESET_PATH"]))
+    check("выделенный локальный набор правил DOMAIN-SUFFIX", rules)
 
-    def proxy():
-        # Same curl/proxy/HTTPS path as the watchdog, without switching servers.
-        result = subprocess.run(["curl", "-x", config["PROXY_URL"], "--connect-timeout", "5",
+    def proxy(key):
+        result = subprocess.run(["curl", "--noproxy", "", "-x", config[key], "--connect-timeout", "5",
                                  "--max-time", "10", "-fsS", "https://discord.com/api/v10/gateway"],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
         if result.returncode or b"gateway.discord.gg" not in result.stdout:
             raise ValueError("Proxy HTTPS check failed")
-    check("HTTPS через локальный прокси (короткий запрос Discord)", proxy)
+    check("HTTPS через рабочий прокси (короткий запрос Discord)", lambda: proxy("PROXY_URL"))
+    if "TG_BOT_TOKEN" not in config:
+        print("WARNING: Telegram не настроен")
+    print("INFO: тестовый прокси проверяется через TEST во время проверки кандидатов")
 
     cron = Path("/opt/var/spool/cron/crontabs/root")
     lines = cron.read_text().splitlines() if cron.is_file() else []
@@ -159,8 +118,6 @@ def main(argv=None):
         print("WARNING: cron/crond не запущен; настрой штатный cron по инструкции")
     else:
         print("OK: процесс cron/crond запущен; его crontab-каталог нужно проверить вручную")
-    print("WARNING: перед копированием проверь конфликты существующих файлов и сделай резервную копию")
-    print("WARNING: совместимость маршрутизатора и восстановление маршрутизации требуют ручной проверки")
     return 1 if errors else 0
 
 

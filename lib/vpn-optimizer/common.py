@@ -6,10 +6,10 @@ import sys
 from urllib.parse import urlsplit
 
 CONFIG_FILE = "/opt/etc/vpn-optimizer.conf"
-REQUIRED = ("SUB_ID", "SELECTOR", "RULESET_TAG", "AWGM_URL", "CLASH_URL",
-            "PROXY_URL", "TG_BOT_TOKEN", "TG_ALLOWED_IDS")
-SHELL_KEYS = ("SUB_ID", "SELECTOR", "AWGM_URL", "CLASH_URL", "PROXY_URL",
-              "NIGHT_HOUR", "NIGHT_TZ")
+REQUIRED = ("PROVIDER", "SELECTOR", "TEST_SELECTOR", "RULESET_TAG", "RULESET_PATH",
+            "MIHOMO_URL", "MIHOMO_SECRET", "PROXY_URL", "TEST_PROXY_URL")
+OPTIONAL = ("NIGHT_HOUR", "NIGHT_TZ", "TG_BOT_TOKEN", "TG_ALLOWED_IDS")
+SHELL_KEYS = ("PROXY_URL", "TEST_PROXY_URL", "NIGHT_HOUR", "NIGHT_TZ")
 
 
 def valid_tag(value):
@@ -33,7 +33,7 @@ def load_config(path=CONFIG_FILE):
                 if not line or line.startswith("#"):
                     continue
                 key, separator, value = line.partition("=")
-                if (not separator or key not in REQUIRED + ("NIGHT_HOUR", "NIGHT_TZ")
+                if (not separator or key not in REQUIRED + OPTIONAL
                         or key in entries or not value or value != value.strip()
                         or value.startswith("REPLACE_")):
                     raise ValueError(f"Invalid config entry at line {number}")
@@ -43,24 +43,35 @@ def load_config(path=CONFIG_FILE):
     for key in REQUIRED:
         if key not in entries:
             raise ValueError(f"Missing config key: {key}")
-    for key in ("SUB_ID", "SELECTOR", "RULESET_TAG"):
+    for key in ("PROVIDER", "SELECTOR", "TEST_SELECTOR", "RULESET_TAG"):
         if not valid_tag(entries[key]):
             raise ValueError(f"Unsupported format: {key} (letters, digits, underscore, hyphen)")
-    for key in ("AWGM_URL", "CLASH_URL", "PROXY_URL"):
+    for key in ("MIHOMO_URL", "PROXY_URL", "TEST_PROXY_URL"):
         try:
             value = entries[key]
             url = urlsplit(value)
             if (url.scheme != "http" or not url.hostname or url.username is not None
                     or url.password is not None or url.path not in ("", "/")
                     or url.query or url.fragment or not url.port
+                    or url.hostname not in ("127.0.0.1", "::1")
                     or not re.fullmatch(r"http://[A-Za-z0-9.\[\]:-]+/?", value)):
                 raise ValueError()
         except ValueError:
-            raise ValueError(f"Invalid {key}: use http://host:port without credentials or path") from None
+            raise ValueError(f"Invalid {key}: use a loopback HTTP URL without credentials or path") from None
         entries[key] = value.rstrip("/")
-    if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", entries["TG_BOT_TOKEN"]):
+    if len({entries["MIHOMO_URL"], entries["PROXY_URL"], entries["TEST_PROXY_URL"]}) != 3:
+        raise ValueError("Mihomo API and both proxies require distinct URLs")
+    if entries["SELECTOR"] == entries["TEST_SELECTOR"]:
+        raise ValueError("SELECTOR and TEST_SELECTOR must differ")
+    if not re.fullmatch(r"[^\x00-\x20\x7f]+", entries["MIHOMO_SECRET"]) or not entries["MIHOMO_SECRET"].isascii():
+        raise ValueError("Invalid MIHOMO_SECRET format")
+    if not re.fullmatch(r"/opt/etc/mihomo/rules/[A-Za-z0-9_-]+\.(yaml|yml|list|txt)", entries["RULESET_PATH"]):
+        raise ValueError("RULESET_PATH must identify a local rule file in /opt/etc/mihomo/rules")
+    if ("TG_BOT_TOKEN" in entries) != ("TG_ALLOWED_IDS" in entries):
+        raise ValueError("Set both Telegram credentials or omit both")
+    if "TG_BOT_TOKEN" in entries and not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", entries["TG_BOT_TOKEN"]):
         raise ValueError("Invalid TG_BOT_TOKEN format")
-    if not re.fullmatch(r"[1-9][0-9]*(,[1-9][0-9]*)*", entries["TG_ALLOWED_IDS"]):
+    if "TG_ALLOWED_IDS" in entries and not re.fullmatch(r"[1-9][0-9]*(,[1-9][0-9]*)*", entries["TG_ALLOWED_IDS"]):
         raise ValueError("Invalid TG_ALLOWED_IDS format")
     legacy = "NIGHT_HOUR" not in entries and "NIGHT_TZ" not in entries
     entries.setdefault("NIGHT_HOUR", "03")
@@ -71,30 +82,6 @@ def load_config(path=CONFIG_FILE):
     if not re.fullmatch(r"LOCAL|MSK-3|UTC0|UTC[+-](?:[0-9]|1[0-4])(?::[0-5][0-9])?", entries["NIGHT_TZ"]):
         raise ValueError("NIGHT_TZ: use LOCAL, MSK-3, UTC0 or a fixed POSIX offset such as UTC-3")
     return entries
-
-
-def validate_ruleset(rulesets, tag):
-    """Only an exclusively owned inline domain_suffix rule-set is writable."""
-    error = "Dedicated rule-set must contain only tag, type=inline and domain_suffix rules"
-    if not isinstance(rulesets, list) or any(not isinstance(item, dict) for item in rulesets):
-        raise ValueError("Unsupported rule-set list response")
-    matches = [item for item in rulesets if item.get("tag") == tag]
-    if len(matches) != 1:
-        raise ValueError("Dedicated rule-set is missing or its tag is duplicated")
-    item = matches[0]
-    if not {"tag", "type", "rules"}.issubset(item) or item["type"] != "inline" or not isinstance(item["rules"], list):
-        raise ValueError(error)
-    domains = []
-    for rule in item["rules"]:
-        if not isinstance(rule, dict) or set(rule) != {"domain_suffix"} or not isinstance(rule["domain_suffix"], list):
-            raise ValueError(error)
-        for domain in rule["domain_suffix"]:
-            if not isinstance(domain, str) or not re.fullmatch(
-                    r"(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
-                    r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", domain):
-                raise ValueError("Unsupported domain_suffix value in dedicated rule-set")
-            domains.append(domain.lower())
-    return sorted(set(domains))
 
 
 if __name__ == "__main__":

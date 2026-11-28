@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Isolated integration tests: mocks local AWGM/Clash/HTTPS, never connects to a router."""
+"""Isolated integration tests: mocks local Mihomo API and HTTPS, never connects to a router."""
 import json
 import os
 from pathlib import Path
@@ -27,37 +27,16 @@ out=arg('-o')
 url=next((x for x in reversed(a) if x.startswith('http://') or x.startswith('https://')), '')
 s.setdefault('calls',[]).append(url)
 code='200'; body=''; result=None
-if '/proxies/sub-test' in url:
-    body=json.dumps({'now':s.get('current','a'), 'all':s.get('members',['a','b','c','d'])})
-elif '/proxies/' in url:
-    tag=url.split('/proxies/')[-1]; body=json.dumps({'type': s.get('types',{}).get(tag,'Vless')})
-elif '/subscriptions/active-member?' in url:
-    data=json.loads(arg('-d','{}')); target=data.get('memberTag')
-    if target in s.get('select_fail',[]):
-        code='500'
-        if target in s.get('select_apply_fail',[]):s['current']=target
-    else:s['current']=target
-elif '/subscriptions/refresh?' in url:
-    code='200'
-elif '/router/settings' in url:
-    mode=s.get('mode','tproxy')
-    body=json.dumps({'enabled': mode!='off', 'routingMode': mode})
-elif '/router/mode' in url:
-    data=json.loads(arg('-d','{}')); target=data.get('mode')
-    if target=='off' and s.get('mode_off_fail',False):
-        s['mode']='off'; code='500'
-    elif target in s.get('mode_restore_fail',[]):code='500'
-    else:s['mode']=target
-elif 'discord.com/api/v10/gateway' in url:
-    if s.get('current','a') in s.get('https_fail',[]):code='503'
+selector = 'test_current' if arg('-x').endswith(':11001') else 'current'
+current = s.get(selector, s.get('current', 'a'))
+if 'discord.com/api/v10/gateway' in url:
+    if current in s.get('https_fail',[]) or (selector == 'current' and current in s.get('work_https_fail',[])):code='503'
     else:body='{"url":"wss://gateway.discord.gg"}'
 elif 'bytes=65536' in url:
     result='200 65536'
 elif 'bytes=5242880' in url:
-    speed=float(s.get('speeds',{}).get(s.get('current','a'),10))
+    speed=float(s.get('speeds',{}).get(current,10))
     result=f'200 5242880 {speed*1000000/8:.1f}'
-elif '/delay-check?' in url:
-    body='{"delay":100}'
 else:
     code='404'
 if out and out != '/dev/null':
@@ -70,6 +49,70 @@ elif arg('-w') == '%{http_code}': print(code,end='')
 elif arg('-w'): print('200 65536',end='')
 elif not out:print(body,end='')
 '''
+
+MOCK_MIHOMO = r'''import fcntl
+import io
+import json
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import unquote, urlsplit
+
+STATE = Path(__STATE__)
+
+class Opener:
+    def open(self, request, timeout):
+        assert request.get_header('Authorization') == 'Bearer synthetic_mihomo_secret'
+        url = urlsplit(request.full_url)
+        path = url.path
+        method = request.get_method()
+        with STATE.with_suffix('.json.lock').open('w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            state = json.loads(STATE.read_text())
+            nodes = state['members']
+            code = 200
+            data = None
+            state.setdefault('calls', []).append(path + ('?' + url.query if url.query else ''))
+            if path == '/providers/proxies/testing':
+                if method == 'GET':
+                    data = {'proxies': [{'name': name, 'type': state.get('types', {}).get(name, 'Vless')} for name in nodes]}
+                elif state.get('refresh_fail'):
+                    code = 503
+                else:
+                    code = 204
+                    if 'refresh_select' in state:
+                        state['current'] = state['refresh_select']
+            elif path.startswith('/providers/proxies/testing/') and path.endswith('/healthcheck'):
+                name = unquote(path.split('/')[4])
+                code = 200 if name in nodes else 404
+                data = {'delay': 100}
+            elif path in ('/proxies/sub-test', '/proxies/test-only'):
+                key = 'current' if path.endswith('sub-test') else 'test_current'
+                if method == 'GET':
+                    data = {'type': 'Selector', 'now': state.get(key, 'a'), 'all': nodes}
+                else:
+                    target = json.loads(request.data)['name']
+                    state.setdefault('selections', []).append([key, target])
+                    if key == 'current' and target in state.get('select_fail', []):
+                        code = 500
+                        if target in state.get('select_apply_fail', []):
+                            state[key] = target
+                    elif key == 'test_current' and state.get('test_select_fail'):
+                        code = 503
+                    else:
+                        state[key] = target
+                        code = 204
+            elif path == '/providers/rules':
+                data = {'providers': {'test': {'behavior': 'Classical', 'vehicleType': 'File'}}}
+            elif path == '/providers/rules/test':
+                code = 503 if state.get('rule_reload_fail') else 204
+            else:
+                code = 404
+            STATE.write_text(json.dumps(state))
+        if code >= 400:
+            raise HTTPError(request.full_url, code, 'PRIVATE_API_SENTINEL', {}, None)
+        return io.BytesIO(b'' if data is None else json.dumps(data).encode())
+'''
+
 
 class Fixture:
     # Router root ownership is mapped only inside the disposable test copy.
@@ -85,11 +128,21 @@ class Fixture:
         self.lib=self.base/'lib'; self.lib.mkdir()
         helper=(SOURCES/'lib/vpn-optimizer/common.py').read_text()
         helper=helper.replace('info.st_uid != 0', 'info.st_uid != os.geteuid()')
-        (self.lib/'common.py').write_text(helper)
         self.original_sys_path=list(sys.path)
         self.original_common=sys.modules.pop('common', None)
+        self.original_mihomo=sys.modules.pop('mihomo', None)
         self.conf=self.opt/'etc'/'vpn-optimizer.conf'
-        self.conf.write_text('SUB_ID=testing\nSELECTOR=sub-test\nRULESET_TAG=test\nAWGM_URL=http://127.0.0.1:2222\nCLASH_URL=http://127.0.0.1:9099\nPROXY_URL=http://127.0.0.1:11000\nTG_BOT_TOKEN=123:synthetic_test_token\nTG_ALLOWED_IDS=123,456\n')
+        self.rule_file=self.opt/'etc'/'mihomo'/'rules'/'test.yaml'
+        self.rule_file.parent.mkdir(parents=True)
+        self.rule_file.write_text('payload: []\n')
+        helper=helper.replace('/opt/etc/vpn-optimizer.conf',str(self.conf))
+        helper=helper.replace('r"/opt/etc/mihomo/rules/', 'r"'+re.escape(str(self.rule_file.parent))+'/')
+        (self.lib/'common.py').write_text(helper)
+        self.conf.write_text('PROVIDER=testing\nSELECTOR=sub-test\nTEST_SELECTOR=test-only\n'
+                             f'RULESET_TAG=test\nRULESET_PATH={self.rule_file}\n'
+                             'MIHOMO_URL=http://127.0.0.1:9099\nMIHOMO_SECRET=synthetic_mihomo_secret\n'
+                             'PROXY_URL=http://127.0.0.1:11000\nTEST_PROXY_URL=http://127.0.0.1:11001\n'
+                             'TG_BOT_TOKEN=123:synthetic_test_token\nTG_ALLOWED_IDS=123,456\n')
         self.conf.chmod(0o600)
         self.mockdir=self.base/'mockbin'; self.mockdir.mkdir()
         curl=self.mockdir/'curl'; curl.write_text(MOCK_CURL); curl.chmod(0o755)
@@ -97,6 +150,13 @@ class Fixture:
         self.env=os.environ.copy()
         self.env['PYTHONDONTWRITEBYTECODE']='1'
         self.statefile=self.base/'state.json'; self.env['VPN_OPTIMIZER_MOCK_STATE']=str(self.statefile)
+        (self.lib/'mock_mihomo.py').write_text(MOCK_MIHOMO.replace('__STATE__',repr(str(self.statefile))))
+        source=(SOURCES/'lib/vpn-optimizer/mihomo.py').read_text()
+        source=source.replace('from common import load_config','from common import load_config\nfrom mock_mihomo import Opener')
+        source=source.replace('build_opener(ProxyHandler({}), NoRedirect())','Opener()')
+        source=source.replace('/opt/var/lib/vpn-optimizer',str(self.opt/'var/lib/vpn-optimizer'))
+        (self.lib/'mihomo.py').write_text(source)
+        sys.modules.pop('mock_mihomo', None)
         self.env['PATH']=str(self.mockdir)+':'+os.environ['PATH']
         self.set_state(current='a', members=['a','b','c','d'], speeds={'a':4,'b':32,'c':12,'d':3}, https_fail=[])
         for name in ('vpn-watchdog.sh','vpn-optimize.sh','vpn-delay-scan.sh'):
@@ -111,12 +171,16 @@ class Fixture:
             p=self.opt/'bin'/name; p.write_text(text); p.chmod(0o755)
         self.cache=self.opt/'var'/'lib'/'vpn-optimizer'/'speed-cache.tsv'
         self.fresh_cache()
-        (self.opt/'var'/'run'/'vpn-delay.cache').write_text('a 100 1\nb 50 1\nc 30 1\nd 10 1\n')
+        (self.opt/'var'/'run'/'vpn-delay.cache').write_text('na 100 1\nnb 50 1\nnc 30 1\nnd 10 1\n')
     def tearDown(self):
         sys.path[:]=self.original_sys_path
         sys.modules.pop('common', None)
         if self.original_common is not None:
             sys.modules['common']=self.original_common
+        sys.modules.pop('mihomo', None)
+        sys.modules.pop('mock_mihomo', None)
+        if self.original_mihomo is not None:
+            sys.modules['mihomo']=self.original_mihomo
         self.tmp.cleanup()
     def bot_code(self):
         return (SOURCES/'etc/telegram-vpn-bot/bot.py').read_text().replace(
@@ -128,29 +192,29 @@ class Fixture:
     def state(self): return json.loads(self.statefile.read_text())
     def fresh_cache(self, stale_b=False):
         ts=int(time.time()); old=ts-200000 if stale_b else ts
-        self.cache.write_text(f'a\t100\t40.0\tGOOD\t{ts}\t1\n'
-                              f'b\t50\t32.0\tGOOD\t{old}\t0\n'
-                              f'c\t30\t12.0\tRESERVE\t{ts}\t0\n'
-                              f'd\t10\t3.0\tSLOW\t{ts}\t0\n')
+        self.cache.write_text(f'na\t100\t40.0\tGOOD\t{ts}\t1\n'
+                              f'nb\t50\t32.0\tGOOD\t{old}\t0\n'
+                              f'nc\t30\t12.0\tRESERVE\t{ts}\t0\n'
+                              f'nd\t10\t3.0\tSLOW\t{ts}\t0\n')
     def run_wd(self, mode, timeout=40):
         return subprocess.run([str(self.opt/'bin'/'vpn-watchdog.sh'),mode],
               capture_output=True,text=True,env=self.env,timeout=timeout)
     def assert_no_speed(self):
         self.assertFalse(any('bytes=5242880' in x for x in self.state().get('calls',[])))
         self.assertFalse(any('bytes=65536' in x for x in self.state().get('calls',[])))
-        self.assertFalse(any('refresh?' in x or 'delay-check?' in x for x in self.state().get('calls',[])))
+        self.assertFalse(any('/healthcheck?' in x for x in self.state().get('calls',[])))
 
 class V25Tests(Fixture, unittest.TestCase):
     def test_switch_success_good_delay_and_cache(self):
         before=(self.opt/'var'/'run'/'vpn-delay.cache').read_bytes()
         result=self.run_wd('--switch-cached')
         self.assertEqual(result.returncode,0,result.stderr+result.stdout)
-        self.assertIn('SWITCH_CACHED_OK|a|b|32.0|GOOD',result.stdout)
+        self.assertIn('SWITCH_CACHED_OK|na|nb|32.0|GOOD',result.stdout)
         self.assertEqual(self.state()['current'],'b')
         rows=self.cache.read_text().splitlines()
         self.assertEqual(len(rows),3)
-        self.assertFalse(any(r.startswith('a\t') for r in rows))
-        self.assertTrue(any(r.startswith('b\t') and r.endswith('\t1') for r in rows))
+        self.assertFalse(any(r.startswith('na\t') for r in rows))
+        self.assertTrue(any(r.startswith('nb\t') and r.endswith('\t1') for r in rows))
         self.assertEqual((self.opt/'var'/'run'/'vpn-delay.cache').read_bytes(),before)
         self.assert_no_speed()
 
@@ -158,7 +222,7 @@ class V25Tests(Fixture, unittest.TestCase):
         self.set_state(https_fail=['b'])
         result=self.run_wd('--switch-cached')
         self.assertEqual(result.returncode,0,result.stderr+result.stdout)
-        self.assertIn('|a|c|12.0|RESERVE',result.stdout)
+        self.assertIn('|na|nc|12.0|RESERVE',result.stdout)
         self.assertEqual(self.state()['current'],'c')
         self.assert_no_speed()
 
@@ -182,7 +246,7 @@ class V25Tests(Fixture, unittest.TestCase):
         self.assert_no_speed()
 
     def test_rollback_failure_reports_alert(self):
-        self.set_state(https_fail=['b','c','d'],select_fail=['a'])
+        self.set_state(work_https_fail=['b','c','d'],select_fail=['a'])
         before=self.cache.read_bytes()
         result=self.run_wd('--switch-cached')
         self.assertEqual(result.returncode,3, result.stdout+result.stderr)
@@ -190,7 +254,7 @@ class V25Tests(Fixture, unittest.TestCase):
         self.assertEqual(self.cache.read_bytes(),before)
 
     def test_switch_api_error_applied_then_rollback(self):
-        self.set_state(select_fail=['b','c','d'], select_apply_fail=['b'])
+        self.set_state(select_fail=['b','c','d'], select_apply_fail=['b'], work_https_fail=['b'])
         before=self.cache.read_bytes()
         result=self.run_wd('--switch-cached')
         self.assertEqual(result.returncode,2,result.stdout+result.stderr)
@@ -202,12 +266,12 @@ class V25Tests(Fixture, unittest.TestCase):
         self.fresh_cache(stale_b=True)
         result=self.run_wd('--switch-cached')
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
-        self.assertIn('|a|c|',result.stdout)
+        self.assertIn('|na|nc|',result.stdout)
         self.assert_no_speed()
 
     def test_whole_cache_expired(self):
         old=int(time.time())-200000
-        self.cache.write_text(f'a\t100\t40\tGOOD\t{old}\t1\nb\t40\t20\tGOOD\t{old}\t0\n')
+        self.cache.write_text(f'na\t100\t40\tGOOD\t{old}\t1\nnb\t40\t20\tGOOD\t{old}\t0\n')
         result=self.run_wd('--switch-cached')
         self.assertEqual(result.returncode,2)
         self.assertIn('missing-or-expired-cache',result.stdout)
@@ -215,23 +279,22 @@ class V25Tests(Fixture, unittest.TestCase):
         self.assert_no_speed()
 
     def test_excluded_server_ignored(self):
-        bad=self.opt/'var'/'run'/'vpn-watchdog.bad'
-        bad.write_text(f'b {int(time.time())}\n')
+        (self.cache.parent/'excluded.json').write_text(json.dumps(['b']))
         result=self.run_wd('--switch-cached')
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
-        self.assertIn('|a|c|',result.stdout)
+        self.assertIn('|na|nc|',result.stdout)
         self.assert_no_speed()
 
     def test_trojan_not_selected(self):
         self.set_state(types={'b':'Trojan'})
         result=self.run_wd('--switch-cached')
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
-        self.assertIn('|a|c|',result.stdout)
+        self.assertIn('|na|nc|',result.stdout)
         self.assert_no_speed()
 
     def test_two_low_speeds_triggers_existing_failover(self):
         monitor=self.opt/'var'/'run'/'vpn-speed-monitor.last'
-        monitor.write_text(f'a {int(time.time())-3700}\n')
+        monitor.write_text(f'na {int(time.time())-3700}\n')
         result=self.run_wd('normal',timeout=60)
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
         self.assertEqual(self.state()['current'],'b')
@@ -247,16 +310,16 @@ class V25Tests(Fixture, unittest.TestCase):
         self.assert_no_speed()
         self.assertTrue(any('discord.com' in x for x in self.state()['calls']))
 
-    def test_routing_restored_after_off_http_failure(self):
-        # Use --recheck to reach routing-mode call without refresh or delay scanning.
-        self.set_state(mode='tproxy', mode_off_fail=True)
+    def test_recheck_keeps_working_group_until_candidate_passes(self):
+        self.set_state(test_select_fail=True, test_current='unavailable')
         before=self.cache.read_bytes()
         result=subprocess.run([str(self.opt/'bin'/'vpn-optimize.sh'),'--recheck'],
              capture_output=True,text=True,env=self.env,timeout=30)
         self.assertEqual(result.returncode,1,result.stdout+result.stderr)
-        self.assertEqual(self.state()['mode'],'tproxy')
+        self.assertEqual(self.state()['current'],'a')
         self.assertEqual(self.cache.read_bytes(),before)
-        self.assertTrue(any('/router/mode' in x for x in self.state()['calls']))
+        self.assertTrue(self.state()['selections'])
+        self.assertTrue(all(key == 'test_current' for key, _ in self.state()['selections']))
 
     def test_telegram_switch_success_and_failure_messages(self):
         code=self.bot_code()
@@ -268,7 +331,7 @@ class V25Tests(Fixture, unittest.TestCase):
         sent=[]
         handler.__globals__['send_message']=lambda chat, message, **kwargs: sent.append(message)
         handler.__globals__['describe_tag']=lambda tag: tag
-        handler.__globals__['run_switch_cached']=lambda: (0,'SWITCH_CACHED_OK|a|b|32.0|GOOD')
+        handler.__globals__['run_switch_cached']=lambda: (0,'SWITCH_CACHED_OK|na|nb|32.0|GOOD')
         handler(123)
         self.assertIn('Предыдущий сервер удалён', sent[-1])
         handler.__globals__['run_switch_cached']=lambda: (3,'SWITCH_CACHED_ERROR|rollback-failed')
@@ -291,7 +354,7 @@ class V25Tests(Fixture, unittest.TestCase):
         code=code.replace('if __name__ == "__main__":\n    cli_main(sys.argv)', '')
         p=self.base/'bot-test.py';p.write_text(code)
         proc=subprocess.run([sys.executable,'-c',
-            'import runpy,sys; a=runpy.run_path(sys.argv[1]); print(sorted(a["ALLOWED_USERS"]),a["RULESET_TAG"],a["TOKEN"]=="123:synthetic_test_token")',
+            'import runpy,sys; a=runpy.run_path(sys.argv[1]); print(sorted(a["ALLOWED_USERS"]),a["CONFIG"]["RULESET_TAG"],a["TOKEN"]=="123:synthetic_test_token")',
             str(p)],capture_output=True,text=True,timeout=10)
         self.assertEqual(proc.returncode,0,proc.stderr)
         self.assertIn('[123, 456] test True',proc.stdout)

@@ -1,5 +1,5 @@
 #!/bin/sh
-# VPN Optimizer watchdog v2.5.1
+# VPN Optimizer watchdog v3.0
 
 umask 077
 CONFIG="/opt/etc/vpn-optimizer.conf"
@@ -8,11 +8,8 @@ CONFIG_VALUES=$(/opt/bin/python3 /opt/lib/vpn-optimizer/common.py --shell "$CONF
 while IFS='=' read -r CONFIG_KEY CONFIG_VALUE
 do
     case "$CONFIG_KEY" in
-        SUB_ID) SUB_ID=$CONFIG_VALUE ;;
-        SELECTOR) SELECTOR=$CONFIG_VALUE ;;
-        AWGM_URL) AWGM_URL=$CONFIG_VALUE ;;
-        CLASH_URL) CLASH_URL=$CONFIG_VALUE ;;
         PROXY_URL) PROXY_URL=$CONFIG_VALUE ;;
+        TEST_PROXY_URL) TEST_PROXY_URL=$CONFIG_VALUE ;;
         NIGHT_HOUR) NIGHT_HOUR=$CONFIG_VALUE ;;
         NIGHT_TZ) NIGHT_TZ=$CONFIG_VALUE ;;
     esac
@@ -20,8 +17,10 @@ done <<CONFIG_DATA
 $CONFIG_VALUES
 CONFIG_DATA
 unset CONFIG_VALUES CONFIG_KEY CONFIG_VALUE
-AWGM="$AWGM_URL"
-CLASH="$CLASH_URL"
+mihomo()
+{
+    /opt/bin/python3 /opt/lib/vpn-optimizer/mihomo.py "$@"
+}
 PROXY="$PROXY_URL"
 
 BOT="/opt/etc/telegram-vpn-bot/bot.py"
@@ -88,7 +87,6 @@ WORK_DIR=$(mktemp -d /tmp/vpn-watchdog.XXXXXX) || {
 }
 TMP="$WORK_DIR/quick.out"
 CAND="$WORK_DIR/candidates"
-SWITCH_OUT="$WORK_DIR/switch.out"
 trap 'rm -rf "$LOCK" "$WORK_DIR"' EXIT INT TERM
 
 log()
@@ -153,7 +151,7 @@ delay_for_log()
 
 speed_test()
 {
-    RESULT=$(curl -x "$PROXY" \
+    RESULT=$(curl --noproxy "" -x "${1:-$PROXY}" \
         --connect-timeout 5 \
         --max-time 12 \
         -sS \
@@ -374,21 +372,14 @@ monitor_current_speed()
     return 0
 }
 
-get_selector()
-{
-    curl -s "$CLASH/proxies/$SELECTOR"
-}
-
 get_current()
 {
-    get_selector |
-        sed -n 's/.*"now":[[:space:]]*"\([^"]*\)".*/\1/p'
+    mihomo current
 }
 
 get_type()
 {
-    curl -s "$CLASH/proxies/$1" |
-        sed -n 's/.*"type":[[:space:]]*"\([^"]*\)".*/\1/p'
+    awk -v s="$1" '$1==s {print $2; exit}' "$WORK_DIR/members"
 }
 
 get_delay()
@@ -433,7 +424,7 @@ speed_class()
 
 health_quick()
 {
-    CODE=$(curl -x "$PROXY" \
+    CODE=$(curl --noproxy "" -x "${1:-$PROXY}" \
         --connect-timeout 5 \
         --max-time 10 \
         -sS \
@@ -447,7 +438,7 @@ health_quick()
 
 health_deep()
 {
-    RESULT=$(curl -x "$PROXY" \
+    RESULT=$(curl --noproxy "" -x "${1:-$PROXY}" \
         --connect-timeout 5 \
         --max-time 15 \
         -sS \
@@ -490,17 +481,7 @@ mark_deep_ok()
 
 switch_to()
 {
-    : > "$SWITCH_OUT"
-
-    curl -sS \
-        --max-time 30 \
-        -o "$SWITCH_OUT" \
-        -w '%{http_code}' \
-        -X POST \
-        -H 'Content-Type: application/json' \
-        -d "{\"memberTag\":\"$1\"}" \
-        "$AWGM/api/singbox/subscriptions/active-member?id=$SUB_ID" \
-        2>/dev/null
+    mihomo select "${2:-work}" "$1"
 }
 
 
@@ -597,14 +578,13 @@ if [ "$MODE" = "--switch-cached" ]; then
         exit 2
     fi
 
-    SELECTOR_JSON=$(get_selector)
-    MEMBERS=$(printf '%s\n' "$SELECTOR_JSON" |
-        sed -n 's/.*"all":[[:space:]]*\[\([^]]*\)\].*/\1/p' |
-        tr ',' '\n' | sed 's/[[:space:]"]//g')
+    MEMBERS=$(mihomo members) || MEMBERS=""
     if [ -z "$MEMBERS" ]; then
         echo "SWITCH_CACHED_ERROR|missing-members"
         exit 2
     fi
+
+    printf '%s\n' "$MEMBERS" > "$WORK_DIR/members"
 
     # Свежесть проверяется для КАЖДОЙ записи, а не только всего файла.
     NOW=$(date +%s)
@@ -645,15 +625,24 @@ if [ "$MODE" = "--switch-cached" ]; then
     while read PRIORITY METRIC SERVER CACHED_SPEED CACHED_CLASS
     do
         [ "$ATTEMPTS" -ge "$MAX_ATTEMPTS" ] && break
-        printf '%s\n' "$MEMBERS" | grep -Fxq "$SERVER" || continue
-        [ "$(get_type "$SERVER")" = "Trojan" ] && continue
+        TYPE=$(get_type "$SERVER")
+        [ -n "$TYPE" ] && [ "$TYPE" != "Trojan" ] || continue
         is_bad "$SERVER" && continue
         ATTEMPTS=$((ATTEMPTS + 1))
 
+        if ! switch_to "$SERVER" test; then
+            log "SWITCH-CACHED: cannot select $SERVER in TEST"
+            continue
+        fi
+        sleep 2
+        if ! health_quick "$TEST_PROXY_URL"; then
+            log "SWITCH-CACHED: $SERVER failed quick HTTPS verification in TEST"
+            continue
+        fi
+
         ROLLBACK_NEEDED=1
-        HTTP=$(switch_to "$SERVER")
-        if [ "$HTTP" != "200" ]; then
-            log "SWITCH-CACHED: cannot select $SERVER (HTTP=$HTTP)"
+        if ! switch_to "$SERVER"; then
+            log "SWITCH-CACHED: cannot select $SERVER in XEOVO"
             continue
         fi
         sleep 2
@@ -677,9 +666,9 @@ if [ "$MODE" = "--switch-cached" ]; then
 
     # Даже если API ошибся, он мог фактически применить смену сервера.
     if [ "$ROLLBACK_NEEDED" = "1" ] && [ "$(get_current)" != "$CURRENT" ]; then
-        HTTP=$(switch_to "$CURRENT")
+        switch_to "$CURRENT"
         if [ "$(get_current)" != "$CURRENT" ]; then
-            log "SWITCH-CACHED ERROR: failed to restore $CURRENT (HTTP=$HTTP)"
+            log "SWITCH-CACHED ERROR: failed to restore $CURRENT"
             echo "SWITCH_CACHED_ERROR|rollback-failed"
             exit 3
         fi
@@ -727,12 +716,8 @@ else
     log "RESELECT: starting sorted selection from current $CURRENT"
 fi
 
-SELECTOR_JSON=$(get_selector)
-
-MEMBERS=$(printf '%s\n' "$SELECTOR_JSON" |
-    sed -n 's/.*"all":[[:space:]]*\[\([^]]*\)\].*/\1/p' |
-    tr ',' '\n' |
-    sed 's/[[:space:]"]//g')
+MEMBERS=$(mihomo members) || exit 1
+printf '%s\n' "$MEMBERS" > "$WORK_DIR/members"
 
 INDEX=0
 : > "$CAND"
@@ -742,15 +727,13 @@ if speed_cache_fresh; then
     CACHE_FRESH=1
 fi
 
-for SERVER in $MEMBERS
+while read -r SERVER TYPE
 do
     [ -z "$SERVER" ] && continue
 
     if [ "$MODE" != "--reselect" ] && [ "$SERVER" = "$CURRENT" ]; then
         continue
     fi
-
-    TYPE=$(get_type "$SERVER")
 
     [ "$TYPE" = "Trojan" ] && continue
     is_bad "$SERVER" && continue
@@ -768,7 +751,7 @@ do
 
     printf '%03d %09d %05d %s %s\n' \
         "$PRIORITY" "$DELAY" "$INDEX" "$SERVER" "$TYPE" >> "$CAND"
-done
+done < "$WORK_DIR/members"
 
 sort "$CAND" > "$CAND.sorted"
 
@@ -790,28 +773,27 @@ do
     [ "$SPEED_TESTED" -ge "$MAX_SPEED_TESTS_FAILOVER" ] && break
     ATTEMPTS=$((ATTEMPTS + 1))
 
-    HTTP=$(switch_to "$SERVER")
-    if [ "$HTTP" != "200" ]; then
-        log "ERROR: cannot select $SERVER ($TYPE), HTTP=$HTTP"
+    if ! switch_to "$SERVER" test; then
+        log "ERROR: cannot select $SERVER in TEST ($TYPE)"
         day_mark_degraded "$SERVER" "switch-error"
         continue
     fi
     sleep 2
 
-    if ! health_quick; then
+    if ! health_quick "$TEST_PROXY_URL"; then
         log "BAD: $SERVER ($TYPE, quick-check)"
         mark_bad "$SERVER"
         day_mark_degraded "$SERVER" "quick-check"
         continue
     fi
-    if ! health_deep; then
+    if ! health_deep "$TEST_PROXY_URL"; then
         log "BAD: $SERVER ($TYPE, deep-check)"
         mark_bad "$SERVER"
         day_mark_degraded "$SERVER" "deep-check"
         continue
     fi
 
-    SPEED=$(speed_test)
+    SPEED=$(speed_test "$TEST_PROXY_URL")
     SPEED_TESTED=$((SPEED_TESTED + 1))
     CLASS=$(classify_speed "$SPEED")
     log "CANDIDATE SPEED: $SERVER ($TYPE, ${SPEED}Mbit/s, $CLASS)"
@@ -856,8 +838,7 @@ elif [ "$SPEED_FAILOVER" != "1" ] && [ -n "$BEST_SLOW" ]; then
 fi
 
 if [ -n "$CHOSEN" ]; then
-    HTTP=$(switch_to "$CHOSEN")
-    if [ "$HTTP" = "200" ]; then
+    if switch_to "$CHOSEN"; then
         sleep 2
         if health_quick && health_deep; then
             mark_deep_ok "$CHOSEN"
@@ -873,16 +854,14 @@ if [ -n "$CHOSEN" ]; then
         fi
         log "ERROR: selected candidate $CHOSEN failed final health check"
     else
-        log "ERROR: cannot select final candidate $CHOSEN, HTTP=$HTTP"
+        log "ERROR: cannot select final candidate $CHOSEN"
     fi
 fi
 
-HTTP=$(switch_to "$CURRENT")
-
-if [ "$HTTP" = "200" ]; then
-    log "ERROR: no suitable server found after $ATTEMPTS attempts ($SPEED_TESTED speed tests); restored $CURRENT"
+if [ -z "$CHOSEN" ] || [ "$(get_current)" = "$CURRENT" ] || switch_to "$CURRENT"; then
+    log "ERROR: no suitable server found after $ATTEMPTS attempts ($SPEED_TESTED speed tests); original=$CURRENT"
 else
-    log "ERROR: no suitable server found after $ATTEMPTS attempts; restore failed HTTP=$HTTP"
+    log "ERROR: no suitable server found after $ATTEMPTS attempts; restore failed"
 fi
 
 exit 1

@@ -1,27 +1,14 @@
 #!/bin/sh
-# VPN Optimizer delay scan v2.5.1
+# VPN Optimizer delay scan v3.0
 
 umask 077
 CONFIG="/opt/etc/vpn-optimizer.conf"
-CONFIG_VALUES=$(/opt/bin/python3 /opt/lib/vpn-optimizer/common.py --shell "$CONFIG") || exit 1
-# Read validated data literally: no source/eval or shell expansion of values.
-while IFS='=' read -r CONFIG_KEY CONFIG_VALUE
-do
-    case "$CONFIG_KEY" in
-        SUB_ID) SUB_ID=$CONFIG_VALUE ;;
-        SELECTOR) SELECTOR=$CONFIG_VALUE ;;
-        AWGM_URL) AWGM_URL=$CONFIG_VALUE ;;
-        CLASH_URL) CLASH_URL=$CONFIG_VALUE ;;
-        PROXY_URL) PROXY_URL=$CONFIG_VALUE ;;
-        NIGHT_HOUR) NIGHT_HOUR=$CONFIG_VALUE ;;
-        NIGHT_TZ) NIGHT_TZ=$CONFIG_VALUE ;;
-    esac
-done <<CONFIG_DATA
-$CONFIG_VALUES
-CONFIG_DATA
-unset CONFIG_VALUES CONFIG_KEY CONFIG_VALUE
-AWGM="$AWGM_URL"
-CLASH="$CLASH_URL"
+/opt/bin/python3 /opt/lib/vpn-optimizer/common.py --shell "$CONFIG" >/dev/null || exit 1
+
+mihomo()
+{
+    /opt/bin/python3 /opt/lib/vpn-optimizer/mihomo.py "$@"
+}
 
 CACHE="/opt/var/run/vpn-delay.cache"
 LASTFILE="/opt/var/run/vpn-delay.last"
@@ -67,13 +54,7 @@ log()
     [ "$MODE" = "--force" ] && echo "$LINE"
 }
 
-SELECTOR_JSON=$(curl -s "$CLASH/proxies/$SELECTOR")
-
-MEMBERS=$(printf '%s\n' "$SELECTOR_JSON" |
-    sed -n 's/.*"all":[[:space:]]*\[\([^]]*\)\].*/\1/p' |
-    tr ',' '\n' |
-    sed 's/[[:space:]"]//g')
-
+MEMBERS=$(mihomo members) || MEMBERS=""
 if [ -z "$MEMBERS" ]; then
     log "DELAY-SCAN ERROR: cannot read selector members"
     echo $((NOW - INTERVAL + RETRY_AFTER)) > "$LASTFILE"
@@ -88,18 +69,7 @@ probe_one()
     TAG="$1"
     OUT="$2"
 
-    RESPONSE=$(curl \
-        --connect-timeout 3 \
-        --max-time 15 \
-        -sS \
-        -X POST \
-        "$AWGM/api/singbox/tunnels/delay-check?tag=$TAG" \
-        2>/dev/null)
-
-    DELAY=$(printf '%s\n' "$RESPONSE" |
-        sed -n 's/.*"delay":[[:space:]]*\([0-9][0-9]*\).*/\1/p')
-
-    [ -n "$DELAY" ] || DELAY=0
+    DELAY=$(mihomo delay "$TAG") || DELAY=0
 
     echo "$TAG $DELAY $(date +%s)" > "$OUT"
 }
@@ -108,7 +78,7 @@ N=0
 BATCH=0
 NEXT_PROGRESS=$PROGRESS_STEP
 
-for TAG in $MEMBERS
+while read -r TAG TYPE
 do
     [ -z "$TAG" ] && continue
 
@@ -129,7 +99,9 @@ do
             done
         fi
     fi
-done
+done <<MEMBER_DATA
+$MEMBERS
+MEMBER_DATA
 
 wait
 

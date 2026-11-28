@@ -1,6 +1,6 @@
 #!/bin/sh
 export PATH="${PATH:+$PATH:}/opt/bin:/opt/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
-# VPN Optimizer nightly optimizer v2.5.1
+# VPN Optimizer nightly optimizer v3.0
 
 # Настройки роутера хранятся только в локальном конфигурационном файле.
 umask 077
@@ -10,11 +10,8 @@ CONFIG_VALUES=$(/opt/bin/python3 /opt/lib/vpn-optimizer/common.py --shell "$CONF
 while IFS='=' read -r CONFIG_KEY CONFIG_VALUE
 do
     case "$CONFIG_KEY" in
-        SUB_ID) SUB_ID=$CONFIG_VALUE ;;
-        SELECTOR) SELECTOR=$CONFIG_VALUE ;;
-        AWGM_URL) AWGM_URL=$CONFIG_VALUE ;;
-        CLASH_URL) CLASH_URL=$CONFIG_VALUE ;;
         PROXY_URL) PROXY_URL=$CONFIG_VALUE ;;
+        TEST_PROXY_URL) TEST_PROXY_URL=$CONFIG_VALUE ;;
         NIGHT_HOUR) NIGHT_HOUR=$CONFIG_VALUE ;;
         NIGHT_TZ) NIGHT_TZ=$CONFIG_VALUE ;;
     esac
@@ -22,8 +19,10 @@ done <<CONFIG_DATA
 $CONFIG_VALUES
 CONFIG_DATA
 unset CONFIG_VALUES CONFIG_KEY CONFIG_VALUE
-AWGM="$AWGM_URL"
-CLASH="$CLASH_URL"
+mihomo()
+{
+    /opt/bin/python3 /opt/lib/vpn-optimizer/mihomo.py "$@"
+}
 PROXY="$PROXY_URL"
 BOT="/opt/etc/telegram-vpn-bot/bot.py"
 
@@ -60,8 +59,6 @@ MAX_CANDIDATE_ATTEMPTS=30
 GOOD_MBPS=20
 RESERVE_MBPS=8
 
-ROUTING_OFF=0
-ORIGINAL_MODE=""
 HAVE_WDLOCK=0
 ORIGIN=""
 MODE="${1:-normal}"
@@ -99,7 +96,6 @@ CAND_ALL="$WORK_DIR/candidates.all"
 CAND_PLAN="$WORK_DIR/candidates.plan"
 CACHE_TMP="$WORK_DIR/speed-cache.tsv"
 FAIL_TMP="$WORK_DIR/speed-failures.tsv"
-SWITCH_OUT="$WORK_DIR/switch.out"
 : > "$CACHE_TMP"
 : > "$FAIL_TMP"
 
@@ -155,21 +151,14 @@ notify_error()
     return 0
 }
 
-get_selector()
-{
-    curl -s "$CLASH/proxies/$SELECTOR"
-}
-
 get_current()
 {
-    get_selector |
-        sed -n 's/.*"now":[[:space:]]*"\([^"]*\)".*/\1/p'
+    mihomo current
 }
 
 get_type()
 {
-    curl -s "$CLASH/proxies/$1" |
-        sed -n 's/.*"type":[[:space:]]*"\([^"]*\)".*/\1/p'
+    awk -v s="$1" '$1==s {print $2; exit}' "$WORK_DIR/members"
 }
 
 get_delay()
@@ -190,17 +179,7 @@ get_delay()
 
 switch_to()
 {
-    : > "$SWITCH_OUT"
-
-    curl -sS \
-        --max-time 30 \
-        -o "$SWITCH_OUT" \
-        -w '%{http_code}' \
-        -X POST \
-        -H 'Content-Type: application/json' \
-        -d "{\"memberTag\":\"$1\"}" \
-        "$AWGM/api/singbox/subscriptions/active-member?id=$SUB_ID" \
-        2>/dev/null
+    mihomo select "${2:-work}" "$1"
 }
 
 
@@ -213,7 +192,7 @@ delay_for_log()
 
 health_quick()
 {
-    CODE=$(curl -x "$PROXY" \
+    CODE=$(curl --noproxy "" -x "${1:-$PROXY}" \
         --connect-timeout 5 \
         --max-time 10 \
         -sS \
@@ -227,7 +206,7 @@ health_quick()
 
 health_deep()
 {
-    RESULT=$(curl -x "$PROXY" \
+    RESULT=$(curl --noproxy "" -x "${1:-$PROXY}" \
         --connect-timeout 5 \
         --max-time 15 \
         -sS \
@@ -352,81 +331,8 @@ recheck_candidate_priority()
     esac
 }
 
-get_router_mode()
-{
-    JSON=$(curl -sS --max-time 10 \
-        "$AWGM/api/singbox/router/settings" 2>/dev/null) || return 1
-
-    ENABLED=$(printf '%s\n' "$JSON" |
-        sed -n 's/.*"enabled":[[:space:]]*\(true\|false\).*/\1/p' |
-        head -n 1)
-
-    MODE=$(printf '%s\n' "$JSON" |
-        sed -n 's/.*"routingMode":[[:space:]]*"\([^"]*\)".*/\1/p' |
-        head -n 1)
-
-    if [ "$ENABLED" = "false" ]; then
-        echo off
-        return 0
-    fi
-
-    [ "$ENABLED" = "true" ] || return 1
-    [ -n "$MODE" ] || return 1
-    echo "$MODE"
-}
-
-set_router_mode()
-{
-    TARGET="$1"
-
-    HTTP=$(curl -sS \
-        --max-time 15 \
-        -o "$WORK_DIR/router-mode.out" \
-        -w '%{http_code}' \
-        -X POST \
-        -H 'Content-Type: application/json' \
-        -d "{\"mode\":\"$TARGET\"}" \
-        "$AWGM/api/singbox/router/mode" \
-        2>/dev/null)
-
-    [ "$HTTP" = "200" ] || return 1
-
-    I=0
-    while [ "$I" -lt 45 ]
-    do
-        CURRENT_MODE=$(get_router_mode 2>/dev/null)
-        [ "$CURRENT_MODE" = "$TARGET" ] && return 0
-
-        sleep 1
-        I=$((I + 1))
-    done
-
-    return 1
-}
-
-restore_routing()
-{
-    [ "$ROUTING_OFF" = "1" ] || return 0
-    [ -n "$ORIGINAL_MODE" ] || return 1
-
-    log "$LABEL: restoring router mode $ORIGINAL_MODE"
-
-    if set_router_mode "$ORIGINAL_MODE"; then
-        ROUTING_OFF=0
-        log "$LABEL: router mode restored to $ORIGINAL_MODE"
-        return 0
-    fi
-
-    log "$LABEL ERROR: cannot restore router mode $ORIGINAL_MODE"
-    return 1
-}
-
 cleanup()
 {
-    if [ "$ROUTING_OFF" = "1" ]; then
-        restore_routing >/dev/null 2>&1
-    fi
-
     [ "$HAVE_WDLOCK" = "1" ] && rm -rf "$WDLOCK"
     rm -rf "$OPTLOCK" "$WORK_DIR"
 }
@@ -435,7 +341,7 @@ trap cleanup EXIT INT TERM
 
 speed_test()
 {
-    RESULT=$(curl -x "$PROXY" \
+    RESULT=$(curl --noproxy "" -x "${1:-$PROXY}" \
         --connect-timeout 5 \
         --max-time 10 \
         -sS \
@@ -663,19 +569,15 @@ if [ "$MODE" = "--recheck" ]; then
 else
     log "$LABEL: starting controlled refresh and benchmark; origin=$ORIGIN; schedule=$NIGHT_HOUR:00 $NIGHT_TZ"
 
-    HTTP=$(curl -sS \
-        --max-time 180 \
-        -o "$WORK_DIR/refresh.out" \
-        -w '%{http_code}' \
-        -X POST \
-        "$AWGM/api/singbox/subscriptions/refresh?id=$SUB_ID" \
-        2>/dev/null)
-
-    if [ "$HTTP" != "200" ]; then
-        log "$LABEL ERROR: subscription refresh failed HTTP=$HTTP"
+    if ! REFRESHED=$(mihomo refresh); then
+        log "$LABEL ERROR: subscription refresh or selector verification failed"
         mark_retry
-        notify_error "refresh подписки завершился ошибкой HTTP=$HTTP"
+        notify_error "не удалось обновить подписку или проверить выбор XEOVO"
         exit 1
+    fi
+    if [ "$REFRESHED" != "$ORIGIN" ]; then
+        log "$LABEL: provider changed active selection $ORIGIN -> $REFRESHED"
+        ORIGIN="$REFRESHED"
     fi
 
     log "$LABEL: subscription refresh completed"
@@ -692,12 +594,7 @@ else
     REFRESH_STATUS="ok"
 fi
 
-SELECTOR_JSON=$(get_selector)
-MEMBERS=$(printf '%s\n' "$SELECTOR_JSON" |
-    sed -n 's/.*"all":[[:space:]]*\[\([^]]*\)\].*/\1/p' |
-    tr ',' '\n' |
-    sed 's/[[:space:]"]//g')
-
+MEMBERS=$(mihomo members) || MEMBERS=""
 if [ -z "$MEMBERS" ]; then
     log "$LABEL ERROR: cannot read selector members"
     mark_retry
@@ -705,14 +602,14 @@ if [ -z "$MEMBERS" ]; then
     exit 1
 fi
 
+printf '%s\n' "$MEMBERS" > "$WORK_DIR/members"
+
 : > "$CAND_ALL"
 INDEX=0
 
-for SERVER in $MEMBERS
+while read -r SERVER TYPE
 do
     [ -z "$SERVER" ] && continue
-
-    TYPE=$(get_type "$SERVER")
     [ "$TYPE" = "Trojan" ] && continue
     is_bad "$SERVER" && continue
 
@@ -725,7 +622,7 @@ do
 
     printf '%03d %09d %05d %s %s\n' \
         "$PRIORITY" "$DELAY" "$INDEX" "$SERVER" "$TYPE" >> "$CAND_ALL"
-done
+done < "$WORK_DIR/members"
 
 sort "$CAND_ALL" -o "$CAND_ALL"
 
@@ -742,7 +639,7 @@ INITIAL_TARGET=$(wc -l < "$CAND_PLAN")
 if ! awk -v s="$ORIGIN" '$4==s {found=1} END {exit !found}' "$CAND_PLAN"; then
     TYPE=$(get_type "$ORIGIN")
 
-    if [ "$TYPE" != "Trojan" ] && ! is_bad "$ORIGIN"; then
+    if [ -n "$TYPE" ] && [ "$TYPE" != "Trojan" ] && ! is_bad "$ORIGIN"; then
         DELAY=$(get_delay "$ORIGIN")
         [ "$DELAY" -gt 0 ] 2>/dev/null || DELAY=999999
         INDEX=$((INDEX + 1))
@@ -758,28 +655,6 @@ awk 'NR==FNR {seen[$4]=1; next} !seen[$4] {print}' \
     "$CAND_PLAN" "$CAND_ALL" >> "$CAND_PLAN.more"
 cat "$CAND_PLAN.more" >> "$CAND_PLAN"
 
-ORIGINAL_MODE=$(get_router_mode)
-if [ -z "$ORIGINAL_MODE" ]; then
-    log "$LABEL ERROR: cannot determine sing-box router mode"
-    mark_retry
-    notify_error "не удалось определить режим маршрутизации AWGM"
-    exit 1
-fi
-
-if [ "$ORIGINAL_MODE" != "off" ]; then
-    log "$LABEL: switching router mode $ORIGINAL_MODE -> off"
-
-    # Ответ API может быть потерян после фактического переключения.
-    # Даже при ошибке пытаемся вернуть исходную маршрутизацию через cleanup.
-    ROUTING_OFF=1
-    if ! set_router_mode off; then
-        log "$LABEL ERROR: cannot switch router mode to off"
-        mark_retry
-        notify_error "не удалось временно отключить VPN-маршрутизацию"
-        exit 1
-    fi
-fi
-
 ATTEMPTS=0
 SPEED_TESTED=0
 GOOD_COUNT=0
@@ -794,13 +669,11 @@ do
     [ "$ATTEMPTS" -gt "$MAX_CANDIDATE_ATTEMPTS" ] && break
     [ "$SPEED_TESTED" -ge "$MAX_SPEED_TESTS" ] && break
 
-    CURRENT=$(get_current)
+    CURRENT=$(mihomo current test) || exit 1
 
     if [ "$CURRENT" != "$SERVER" ]; then
-        HTTP=$(switch_to "$SERVER")
-
-        if [ "$HTTP" != "200" ]; then
-            log "$LABEL BAD: cannot select $SERVER ($TYPE), HTTP=$HTTP"
+        if ! switch_to "$SERVER" test; then
+            log "$LABEL BAD: cannot select $SERVER in TEST ($TYPE)"
             write_failure "$SERVER" "$DELAY_NUM" "switch"
             [ "$MODE" = "--recheck" ] && day_mark_degraded "$SERVER" "recheck-switch"
             continue
@@ -809,7 +682,7 @@ do
         sleep 2
     fi
 
-    if ! health_quick; then
+    if ! health_quick "$TEST_PROXY_URL"; then
         log "$LABEL BAD: $SERVER ($TYPE, ${DELAY_NUM}ms, quick-check)"
         write_failure "$SERVER" "$DELAY_NUM" "quick"
         mark_bad "$SERVER"
@@ -817,7 +690,7 @@ do
         continue
     fi
 
-    if ! health_deep; then
+    if ! health_deep "$TEST_PROXY_URL"; then
         log "$LABEL BAD: $SERVER ($TYPE, ${DELAY_NUM}ms, deep-check)"
         write_failure "$SERVER" "$DELAY_NUM" "deep"
         mark_bad "$SERVER"
@@ -827,7 +700,7 @@ do
 
     mark_deep_ok "$SERVER"
 
-    SPEED=$(speed_test)
+    SPEED=$(speed_test "$TEST_PROXY_URL")
     CLASS=$(classify_speed "$SPEED")
     SPEED_TESTED=$((SPEED_TESTED + 1))
 
@@ -846,11 +719,6 @@ done < "$CAND_PLAN"
 if [ ! -s "$CACHE_TMP" ]; then
     log "$LABEL ERROR: no server completed speed benchmark"
 
-    if [ -n "$ORIGIN" ]; then
-        switch_to "$ORIGIN" >/dev/null 2>&1
-    fi
-
-    restore_routing
     mark_retry
     notify_error "ни один сервер не прошёл ночной benchmark"
     exit 1
@@ -873,16 +741,13 @@ fi
 
 if [ -z "$BEST" ]; then
     log "$LABEL ERROR: cannot select best benchmarked server"
-    restore_routing
     mark_retry
     notify_error "не удалось выбрать сервер из speed-cache"
     exit 1
 fi
 
-HTTP=$(switch_to "$BEST")
-if [ "$HTTP" != "200" ]; then
-    log "$LABEL ERROR: cannot select best server $BEST, HTTP=$HTTP"
-    restore_routing
+if ! switch_to "$BEST"; then
+    log "$LABEL ERROR: cannot select best server $BEST"
     mark_retry
     notify_error "не удалось включить выбранный сервер"
     exit 1
@@ -891,16 +756,10 @@ fi
 sleep 2
 mark_selected_in_cache "$BEST"
 
-if ! restore_routing; then
-    mark_retry
-    notify_error "benchmark завершён, но не удалось восстановить VPN-маршрутизацию"
-    exit 1
-fi
-
 sleep 3
 
 if ! final_health "$BEST"; then
-    log "$LABEL ERROR: selected $BEST failed final health after routing restore"
+    log "$LABEL ERROR: selected $BEST failed final health"
     mark_bad "$BEST"
     [ "$MODE" = "--recheck" ] && day_mark_degraded "$BEST" "recheck-final-health"
 
@@ -923,8 +782,7 @@ if ! final_health "$BEST"; then
         [ "$SERVER" = "$BEST" ] && continue
         is_bad "$SERVER" && continue
 
-        HTTP=$(switch_to "$SERVER")
-        [ "$HTTP" = "200" ] || continue
+        switch_to "$SERVER" || continue
         sleep 2
 
         if final_health "$SERVER"; then
@@ -939,7 +797,7 @@ if ! final_health "$BEST"; then
     if [ -z "$FINAL" ]; then
         log "$LABEL ERROR: all benchmarked servers failed final health"
         mark_retry
-        notify_error "после восстановления маршрутизации все измеренные серверы провалили контроль"
+        notify_error "все измеренные серверы провалили итоговую проверку"
         exit 1
     fi
 
@@ -974,7 +832,7 @@ DELAY_OK=$(awk '$2 > 0 {n++} END {print n+0}' "$DELAYFILE" 2>/dev/null)
 FINISHED_LOCAL="$(night_date '+%d.%m.%Y %H:%M %z') ($NIGHT_TZ)"
 
 cat > "$SPEEDMETA.tmp" <<META
-version=2.5.1
+version=3.0
 run_kind=$RUN_KIND
 date=$TODAY
 finished_local=$FINISHED_LOCAL
@@ -988,8 +846,7 @@ good=$GOOD_COUNT
 reserve=$RESERVE_COUNT
 slow=$SLOW_COUNT
 selected=$BEST
-router_mode=$ORIGINAL_MODE
-router_restored=ok
+routing=unchanged
 META
 mv "$SPEEDMETA.tmp" "$SPEEDMETA"
 
