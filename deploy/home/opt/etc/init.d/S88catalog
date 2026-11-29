@@ -1,0 +1,38 @@
+#!/bin/sh
+
+PATH=/opt/bin:/opt/sbin:/usr/bin:/bin
+PYTHON=/opt/bin/python3
+SCRIPT=/opt/lib/vpn-optimizer/catalog-update.py
+PIDFILE=/opt/var/run/catalog.pid
+umask 077
+
+running() {
+    [ -s "$PIDFILE" ] || return 1
+    PID=$(cat "$PIDFILE")
+    case "$PID" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$PID" -gt 1 ] && kill -0 "$PID" 2>/dev/null &&
+        [ -r "/proc/$PID/cmdline" ] &&
+        tr '\000' ' ' < "/proc/$PID/cmdline" | grep -Fq "$SCRIPT serve "
+}
+
+case "$1" in
+    start)
+        running && exit 0
+        mkdir -p /opt/var/run
+        nohup "$PYTHON" "$SCRIPT" serve </dev/null >/dev/null 2>&1 &
+        echo "$!" > "$PIDFILE"
+        sleep 1
+        running
+        ;;
+    stop)
+        if running; then kill "$PID"; fi
+        rm -f "$PIDFILE"
+        ;;
+    check)
+        running
+        ;;
+    *)
+        printf 'Usage: %s {start|stop|check}\n' "$0" >&2
+        exit 1
+        ;;
+esac
