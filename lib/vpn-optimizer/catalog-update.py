@@ -162,7 +162,8 @@ def build_catalog(config, seed):
 
 def subscription_body():
     catalog = json.loads(CATALOG.read_bytes())
-    return base64.b64encode("\n".join(node["uri"] for node in catalog["nodes"]).encode()) + b"\n"
+    # Throne decodes HTTP bodies in strict Base64 mode without trimming.
+    return base64.b64encode("\n".join(node["uri"] for node in catalog["nodes"]).encode())
 
 
 def serve(token):
