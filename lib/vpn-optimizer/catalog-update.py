@@ -1,0 +1,236 @@
+"""Build and optionally serve the daily client subscription."""
+import argparse
+import base64
+from collections import Counter
+from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import ipaddress
+import json
+import math
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import sys
+from urllib.parse import quote, urlencode
+from uuid import UUID
+
+from common import load_config
+from mihomo import atomic_write, server_name
+
+STATE = Path("/opt/var/lib/vpn-optimizer")
+PROVIDERS = Path("/opt/etc/mihomo/providers")
+LOCKS = (Path("/tmp/vpn-optimize.lock"), Path("/tmp/vpn-watchdog.lock"))
+CATALOG = STATE / "catalog.json"
+COMMON_FIELDS = {"name", "type", "server", "port", "udp"}
+TLS_WS_FIELDS = {"uuid", "tls", "servername", "network", "ws-opts"}
+
+
+class CatalogError(Exception):
+    pass
+
+
+def text_field(node, key):
+    value = node[key]
+    if not isinstance(value, str) or not value:
+        raise CatalogError("invalid node field")
+    return value
+
+
+def share_uri(node):
+    """Encode the node shapes used by the Home Clash feed, rejecting other parameters."""
+    protocol = node["type"]
+    extra = {
+        "hysteria2": {"password", "sni", "servername"},
+        "ss": {"cipher", "password"},
+        "vless": TLS_WS_FIELDS,
+        "vmess": TLS_WS_FIELDS | {"alterId", "cipher"},
+    }.get(protocol)
+    if extra is None or node.keys() - COMMON_FIELDS - extra or node.get("udp", True) is not True:
+        raise CatalogError("node has parameters outside the supported URI format")
+
+    name = text_field(node, "name")
+    server = text_field(node, "server")
+    if ":" in server:
+        ipaddress.IPv6Address(server)
+        host = f"[{server}]"
+    elif re.fullmatch(r"[A-Za-z0-9.-]+", server, re.ASCII):
+        host = server
+    else:
+        raise CatalogError("invalid node address")
+    port = node["port"]
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise CatalogError("invalid node port")
+    address = f"{host}:{port}"
+    label = quote(name, safe="")
+
+    if protocol == "ss":
+        credentials = f'{text_field(node, "cipher")}:{text_field(node, "password")}'
+        encoded = base64.urlsafe_b64encode(credentials.encode()).decode().rstrip("=")
+        return f"ss://{encoded}@{address}#{label}"
+    if protocol == "hysteria2":
+        sni = text_field(node, "sni")
+        if node.get("servername", sni) != sni:
+            raise CatalogError("conflicting Hysteria2 TLS names")
+        secret = quote(text_field(node, "password"), safe="")
+        return f"hysteria2://{secret}@{address}/?{urlencode({'sni': sni}, quote_via=quote)}#{label}"
+
+    ws = node["ws-opts"]
+    if node["tls"] is not True or node["network"] != "ws" or ws.keys() != {"path"}:
+        raise CatalogError("only the original TLS WebSocket settings can be encoded")
+    path = text_field(ws, "path")
+    sni = text_field(node, "servername")
+    user = str(UUID(text_field(node, "uuid")))
+    if protocol == "vless":
+        query = urlencode({
+            "encryption": "none", "security": "tls", "type": "ws",
+            "sni": sni, "host": server, "path": path,
+        }, quote_via=quote)
+        return f"vless://{user}@{address}?{query}#{label}"
+    if type(node["alterId"]) is not int or node["alterId"] != 0:
+        raise CatalogError("only VMess with alterId 0 can be encoded")
+    payload = json.dumps({
+        "v": "2", "ps": name, "add": server, "port": str(port),
+        "id": user, "aid": "0", "scy": text_field(node, "cipher"), "net": "ws",
+        "type": "none", "host": server, "path": path, "tls": "tls", "sni": sni,
+    }, ensure_ascii=False, separators=(",", ":"))
+    return "vmess://" + base64.b64encode(payload.encode()).decode()
+
+
+def build_catalog(config, seed):
+    if seed and CATALOG.exists():
+        raise CatalogError("initial catalog already exists")
+    meta = dict(line.split("=", 1) for line in (STATE / "speed-cache.meta").read_text().splitlines())
+    run_kinds = ("nightly", "force") if seed else ("nightly",)
+    if meta["version"] != "3.0" or meta["refresh"] != "ok" or meta["run_kind"] not in run_kinds:
+        raise CatalogError("a completed full optimization is required")
+    epoch = int(meta["epoch"])
+    if CATALOG.exists():
+        previous = json.loads(CATALOG.read_bytes())
+        if previous["date"] >= meta["date"] or previous["epoch"] >= epoch:
+            return
+
+    results = {}
+    for line in (STATE / "speed-cache.tsv").read_text().splitlines():
+        identifier, delay, speed, category, checked_at, _selected = line.split("\t")
+        if category not in ("GOOD", "RESERVE"):
+            continue
+        name = server_name(identifier)
+        delay_ms, speed_mbit_s, measured = int(delay), float(speed), int(checked_at)
+        if (name in results or not math.isfinite(speed_mbit_s) or speed_mbit_s <= 0
+                or delay_ms <= 0 or not 0 < measured <= epoch):
+            raise CatalogError("invalid or duplicate benchmark result")
+        results[name] = {
+            "category": category, "speed_mbit_s": speed_mbit_s, "delay_ms": delay_ms,
+            "checked_at": measured,
+        }
+    counts = Counter(item["category"] for item in results.values())
+    if not results or any(counts[k] != int(meta[k.lower()]) for k in ("GOOD", "RESERVE")):
+        raise CatalogError("benchmark cache no longer matches the completed run")
+
+    source = PROVIDERS / (config["PROVIDER"] + ".yaml")
+    raw = subprocess.run(
+        ["/opt/sbin/yq", "-o=json", ".proxies", str(source)],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=15,
+    )
+    proxies = json.loads(raw.stdout)
+    matched = {}
+    for node in proxies:
+        name = node["name"]
+        if name in results:
+            if name in matched:
+                raise CatalogError("selected node name occurs twice in provider cache")
+            matched[name] = node
+    if results.keys() != matched.keys():
+        raise CatalogError("selected nodes are missing from provider cache")
+
+    entries = []
+    for name, data in results.items():
+        node = matched[name]
+        try:
+            uri = share_uri(node)
+        except (CatalogError, KeyError, ValueError, TypeError, AttributeError):
+            raise CatalogError("selected node cannot be encoded without loss") from None
+        entries.append({**data, "config": node, "uri": uri})
+    catalog = {
+        "date": meta["date"], "epoch": epoch, "run_kind": meta["run_kind"],
+        "nodes": entries,
+    }
+    atomic_write(CATALOG, json.dumps(catalog, ensure_ascii=False, allow_nan=False).encode() + b"\n")
+    print(f"CATALOG: published data for {len(entries)} nodes")
+
+
+def subscription_body():
+    catalog = json.loads(CATALOG.read_bytes())
+    return base64.b64encode("\n".join(node["uri"] for node in catalog["nodes"]).encode()) + b"\n"
+
+
+def serve(token):
+    if not re.fullmatch(r"[0-9a-f]{64}", token):
+        raise CatalogError("configure a 32-byte hexadecimal access token")
+    expected = ("/feed/" + token).encode()
+
+    class Handler(BaseHTTPRequestHandler):
+        timeout = 5
+
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            if not secrets.compare_digest(self.path.encode(), expected):
+                self.send_error(404)
+                return
+            try:
+                body = subscription_body()
+            except (OSError, ValueError, KeyError, TypeError):
+                self.send_error(503)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Cache-Control", "private, no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with HTTPServer(("127.0.0.1", 18744), Handler) as listener:
+        listener.serve_forever()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("update", "seed", "export", "serve"))
+    command = parser.parse_args().command
+    try:
+        if command == "export":
+            if sys.stdout.isatty():
+                raise CatalogError("redirect subscription output to a protected destination")
+            sys.stdout.buffer.write(subscription_body())
+            return 0
+
+        config = load_config()
+        if command == "serve":
+            serve(config.get("CATALOG_ACCESS_TOKEN", ""))
+            return 0
+
+        enabled = config.get("CATALOG_ENABLED", "0")
+        if enabled == "0":
+            return 0
+        if enabled != "1":
+            raise CatalogError("CATALOG_ENABLED must be 0 or 1")
+        with ExitStack() as stack:
+            if command == "seed":
+                for lock in LOCKS:
+                    lock.mkdir()
+                    stack.callback(lock.rmdir)
+            build_catalog(config, seed=command == "seed")
+    except CatalogError as error:
+        print(f"CATALOG: {error}", file=sys.stderr)
+        return 1
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError):
+        print("CATALOG: cannot read, validate or write subscription data", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -17,6 +17,8 @@ cp "$source_dir/etc/init.d/S99vpn-watchdog" /opt/etc/init.d/
 chmod 755 /opt/etc/init.d/S99vpn-watchdog
 cp "$source_dir/lib/vpn-optimizer/common.py" "$source_dir/lib/vpn-optimizer/mihomo.py" /opt/lib/vpn-optimizer/
 chmod 644 /opt/lib/vpn-optimizer/common.py /opt/lib/vpn-optimizer/mihomo.py
+cp "$source_dir/lib/vpn-optimizer/catalog-update.py" /opt/lib/vpn-optimizer/
+chmod 644 /opt/lib/vpn-optimizer/catalog-update.py
 cp "$source_dir/etc/telegram-vpn-bot/bot.py" /opt/etc/telegram-vpn-bot/bot.py
 if grep -q '^TG_BOT_TOKEN=[0-9]' "$cfg" && grep -q '^TG_ALLOWED_IDS=[0-9]' "$cfg"; then
     chmod 755 /opt/etc/telegram-vpn-bot/bot.py

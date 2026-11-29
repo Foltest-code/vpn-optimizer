@@ -861,6 +861,11 @@ FINAL_CLASS=$(awk -v s="$BEST" '$1==s {print $4}' "$SPEEDCACHE")
 
 log "$LABEL OK: selected $BEST (${FINAL_DELAY}ms, ${FINAL_SPEED}Mbit/s, $FINAL_CLASS); tested=$SPEED_TESTED good=$GOOD_COUNT reserve=$RESERVE_COUNT slow=$SLOW_COUNT"
 
+if [ "$MODE" = "normal" ]; then
+    /opt/bin/python3 /opt/lib/vpn-optimizer/catalog-update.py update >> "$LOG" 2>&1 ||
+        log "CATALOG: previous subscription retained"
+fi
+
 if [ "$MODE" != "--recheck" ]; then
     notify_nightly
 fi
