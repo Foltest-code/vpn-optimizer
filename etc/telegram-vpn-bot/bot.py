@@ -996,7 +996,7 @@ def process_message(message):
 
 def load_offset():
     try:
-        return int(read_text(OFFSET_FILE))
+        return int(Path(OFFSET_FILE).read_text(encoding="utf-8"))
     except Exception:
         return None
 
