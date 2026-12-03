@@ -13,6 +13,7 @@ here = Path(__file__).resolve().parent
 sys.path.insert(0, str(here if (here / "mihomo.py").is_file() else here.parent / "lib/vpn-optimizer"))
 from common import CONFIG_FILE, load_config
 from mihomo import Mihomo, read_domains
+from subscription import provider_config, validate_url
 
 
 def check_selectors(api):
@@ -83,6 +84,13 @@ def main(argv=None):
 
     api = Mihomo(config)
     check("обе группы Mihomo используют заданную подписку", lambda: check_selectors(api))
+
+    def subscription():
+        _, url, cache = provider_config(config)
+        validate_url(url)
+        if not cache.is_file():
+            raise ValueError("Local provider cache is missing")
+    check("локальный провайдер и HTTPS-ссылка Clash", subscription)
 
     def rules():
         api.check_rule_provider()

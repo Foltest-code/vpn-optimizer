@@ -1,5 +1,5 @@
 #!/opt/bin/python3
-# VPN Optimizer Telegram bot v3.0
+# VPN Optimizer Telegram bot v3.0.1
 
 import html
 import json
@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from threading import Thread
 import time
 import urllib.parse
 import urllib.request
@@ -261,6 +262,26 @@ def run_speed_recheck():
     return result.returncode, output
 
 
+def set_subscription(chat_id, url):
+    try:
+        result = subprocess.run(
+            [OPTIMIZER_SCRIPT, "--set-subscription"], input=(url + "\n").encode(),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        messages = {
+            0: "Подписка заменена. Полная оптимизация завершена.",
+            1: "Полная оптимизация завершилась с ошибкой. Проверь журнал VPN Optimizer.",
+            2: "VPN Optimizer занят. Повтори команду после завершения проверки.",
+            3: "Некорректная или недоступная Clash-подписка. Прежняя подписка сохранена.",
+            4: "Не удалось проверить группу XEOVO или TEST. Прежняя подписка сохранена.",
+            5: "Не удалось применить подписку в Mihomo. Прежняя подписка сохранена.",
+            6: "Ошибка восстановления провайдера Mihomo. Проверь журнал VPN Optimizer.",
+        }
+        send_message(chat_id, messages.get(result.returncode, messages[1]))
+    except (OSError, RuntimeError) as error:
+        print(f"SET-SUBSCRIPTION ERROR ({type(error).__name__})", flush=True)
+
+
 def run_switch_cached():
     result = subprocess.run(
         [WATCHDOG_SCRIPT, "--switch-cached"],
@@ -500,12 +521,13 @@ def speedcache_report_html(title="VPN Optimizer — speed-cache"):
 
     run_kind = meta.get("run_kind", "nightly")
 
-    if refresh == "ok":
-        refresh_text = "обновлена"
-    elif refresh == "skipped" and run_kind == "recheck":
-        refresh_text = "без обновления (recheck)"
-    else:
-        refresh_text = refresh
+    refresh_text = {
+        "ok": "обновлена",
+        "vpn": "обновлена через VPN",
+        "direct": "обновлена напрямую",
+        "cached": "не обновлена, использована сохранённая подписка",
+        "skipped": "без обновления (recheck)" if run_kind == "recheck" else "неизвестно",
+    }.get(refresh, "неизвестно")
 
     routing_text = "без изменений" if meta.get("routing") == "unchanged" else "—"
 
@@ -604,6 +626,7 @@ VPN Optimizer:
 /recheck — проверить скорость до 18 кандидатов с сохранёнными задержками и при необходимости переключиться. Во время теста VPN-маршрутизация клиентов временно отключена
 /switch — перейти на лучшую альтернативу из сохранённой статистики без нового замера; HTTPS-проверка и возврат при неудаче
 /speedcache — показать последнее сохранённое измерение
+/setsubscription <URL> — проверить и заменить Clash-подписку, затем выполнить полную оптимизацию
 /exclude — исключить текущий сервер и выбрать новый
 /excluded — показать исключённые серверы
 /restore N — вернуть сервер №N из списка исключённых
@@ -899,6 +922,15 @@ def process_message(message):
 
     if text in ("/start", "/help", "/?"):
         send_message(chat_id, HELP_TEXT)
+        return
+
+    command, _, argument = text.partition(" ")
+    if command == "/setsubscription":
+        if not argument.strip():
+            send_message(chat_id, "Используй /setsubscription <URL> со ссылкой HTTPS на Clash-подписку.")
+            return
+        send_message(chat_id, "Проверяю новую подписку. Полная оптимизация может занять около получаса.")
+        Thread(target=set_subscription, args=(chat_id, argument.strip()), daemon=True).start()
         return
 
     if text == "/speed":

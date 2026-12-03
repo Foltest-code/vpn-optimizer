@@ -156,6 +156,22 @@ class Fixture:
         source=source.replace('build_opener(ProxyHandler({}), NoRedirect())','Opener()')
         source=source.replace('/opt/var/lib/vpn-optimizer',str(self.opt/'var/lib/vpn-optimizer'))
         (self.lib/'mihomo.py').write_text(source)
+        (self.lib/'subscription.py').write_text('''import os, json, sys
+from pathlib import Path
+from common import load_config
+from mihomo import Mihomo
+state = json.loads(Path(os.environ['VPN_OPTIMIZER_MOCK_STATE']).read_text())
+if state.get('refresh_fail'):
+    sys.exit(3)
+route = state.get('refresh_route', 'vpn')
+if route != 'cached':
+    Mihomo(load_config()).reload_provider()
+print(route)
+''')
+        (self.lib/'catalog-update.py').write_text('''import os
+from pathlib import Path
+Path(os.environ['VPN_OPTIMIZER_MOCK_STATE']).with_suffix('.catalog').touch()
+''')
         sys.modules.pop('mock_mihomo', None)
         self.env['PATH']=str(self.mockdir)+':'+os.environ['PATH']
         self.set_state(current='a', members=['a','b','c','d'], speeds={'a':4,'b':32,'c':12,'d':3}, https_fail=[])

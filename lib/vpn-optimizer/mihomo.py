@@ -204,9 +204,8 @@ class Mihomo:
             if self.current(test) != identifier:
                 raise
 
-    def refresh(self):
-        self.request(self.provider_path, method="PUT", timeout=180)
-        return self.current()
+    def reload_provider(self):
+        self.request(self.provider_path, method="PUT", timeout=30)
 
     def check_rule_provider(self):
         result = self.request("/providers/rules")
@@ -232,8 +231,6 @@ def main(arguments):
         print(api.delay(args[0]))
     elif command == "select":
         api.select(args[1], test=args[0] == "test")
-    elif command == "refresh":
-        print(api.refresh())
     else:
         raise ValueError("Unknown Mihomo command")
 

@@ -39,7 +39,10 @@ if [ "$MODE" != "--force" ]; then
     [ "$AGE" -lt "$INTERVAL" ] && exit 0
 fi
 
-mkdir "$LOCK" 2>/dev/null || exit 0
+if ! mkdir "$LOCK" 2>/dev/null; then
+    [ "$MODE" = "--force" ] && exit 2
+    exit 0
+fi
 WORK=$(mktemp -d /tmp/vpn-delay-scan.XXXXXX) || {
     rmdir "$LOCK"
     exit 1

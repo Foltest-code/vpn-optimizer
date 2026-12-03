@@ -1,6 +1,6 @@
 #!/bin/sh
 export PATH="${PATH:+$PATH:}/opt/bin:/opt/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
-# VPN Optimizer nightly optimizer v3.0
+# VPN Optimizer nightly optimizer v3.0.1
 
 # Настройки роутера хранятся только в локальном конфигурационном файле.
 umask 077
@@ -72,6 +72,10 @@ case "$MODE" in
         LABEL="NIGHTLY"
         RUN_KIND="force"
         ;;
+    --set-subscription)
+        LABEL="SET-SUBSCRIPTION"
+        RUN_KIND="subscription"
+        ;;
     *)
         MODE="normal"
         LABEL="NIGHTLY"
@@ -138,9 +142,9 @@ notify_nightly()
 
 notify_error()
 {
-    # /recheck вызывается из Telegram-бота: ошибку вернёт сам обработчик команды,
+    # Ошибку команды Telegram вернёт сам обработчик команды,
     # поэтому отдельное широковещательное сообщение здесь не отправляем.
-    [ "$MODE" = "--recheck" ] && return 0
+    case "$MODE" in --recheck|--set-subscription) return 0 ;; esac
     [ -x "$BOT" ] || return 0
 
     if ! "$BOT" --notify-nightly-error "$*" >> "$LOG" 2>&1; then
@@ -337,7 +341,9 @@ cleanup()
     rm -rf "$OPTLOCK" "$WORK_DIR"
 }
 
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 speed_test()
 {
@@ -542,7 +548,7 @@ do
     if [ "$WAITED" -ge 60 ]; then
         log "$LABEL: watchdog busy; retry later"
         mark_retry
-        [ "$MODE" = "--recheck" ] && exit 2
+        [ "$MODE" != "normal" ] && exit 2
         exit 0
     fi
 done
@@ -550,10 +556,10 @@ HAVE_WDLOCK=1
 
 ORIGIN=$(get_current)
 if [ -z "$ORIGIN" ]; then
-    log "$LABEL ERROR: cannot determine current server"
+    log "$LABEL ERROR: XEOVO selector verification failed"
     mark_retry
-    notify_error "не удалось определить текущий сервер"
-    exit 1
+    notify_error "не удалось проверить группу XEOVO"
+    exit 4
 fi
 
 if [ "$MODE" = "--recheck" ]; then
@@ -569,10 +575,34 @@ if [ "$MODE" = "--recheck" ]; then
 else
     log "$LABEL: starting controlled refresh and benchmark; origin=$ORIGIN; schedule=$NIGHT_HOUR:00 $NIGHT_TZ"
 
-    if ! REFRESHED=$(mihomo refresh); then
-        log "$LABEL ERROR: subscription refresh or selector verification failed"
+    if [ "$MODE" = "--set-subscription" ]; then
+        REFRESH_STATUS=$(/opt/bin/python3 /opt/lib/vpn-optimizer/subscription.py --replace 2>> "$LOG")
+    else
+        REFRESH_STATUS=$(/opt/bin/python3 /opt/lib/vpn-optimizer/subscription.py 2>> "$LOG")
+    fi
+    REFRESH_CODE=$?
+    if [ "$REFRESH_CODE" -ne 0 ]; then
+        case "$REFRESH_CODE" in
+            3) ERROR="не удалось загрузить корректную подписку" ;;
+            4) ERROR="не удалось проверить группу XEOVO или TEST" ;;
+            6) ERROR="не удалось восстановить прежний провайдер Mihomo" ;;
+            *) ERROR="не удалось применить подписку в Mihomo" ;;
+        esac
+        log "$LABEL ERROR: $ERROR"
         mark_retry
-        notify_error "не удалось обновить подписку или проверить выбор XEOVO"
+        notify_error "$ERROR"
+        exit "$REFRESH_CODE"
+    fi
+    if [ "$REFRESH_STATUS" = "cached" ]; then
+        log "$LABEL WARNING: subscription downloads failed; using saved subscription"
+    else
+        log "$LABEL: subscription refreshed via $REFRESH_STATUS"
+    fi
+    REFRESHED=$(get_current) || REFRESHED=""
+    if [ -z "$REFRESHED" ]; then
+        log "$LABEL ERROR: XEOVO selector verification failed after refresh"
+        mark_retry
+        notify_error "не удалось проверить группу XEOVO после загрузки подписки"
         exit 1
     fi
     if [ "$REFRESHED" != "$ORIGIN" ]; then
@@ -580,7 +610,6 @@ else
         ORIGIN="$REFRESHED"
     fi
 
-    log "$LABEL: subscription refresh completed"
     sleep 5
 
     /opt/bin/vpn-delay-scan.sh --force
@@ -591,14 +620,13 @@ else
         exit 1
     fi
 
-    REFRESH_STATUS="ok"
 fi
 
 MEMBERS=$(mihomo members) || MEMBERS=""
 if [ -z "$MEMBERS" ]; then
     log "$LABEL ERROR: cannot read selector members"
     mark_retry
-    notify_error "не удалось прочитать список серверов подписки"
+    notify_error "не удалось прочитать список серверов группы XEOVO"
     exit 1
 fi
 
@@ -832,11 +860,12 @@ DELAY_OK=$(awk '$2 > 0 {n++} END {print n+0}' "$DELAYFILE" 2>/dev/null)
 FINISHED_LOCAL="$(night_date '+%d.%m.%Y %H:%M %z') ($NIGHT_TZ)"
 
 cat > "$SPEEDMETA.tmp" <<META
-version=3.0
+version=3.0.1
 run_kind=$RUN_KIND
 date=$TODAY
 finished_local=$FINISHED_LOCAL
 epoch=$(date +%s)
+started_epoch=$NOW
 delay_ok=$DELAY_OK
 delay_total=$DELAY_TOTAL
 subscription_total=$DELAY_TOTAL
@@ -866,8 +895,6 @@ if [ "$MODE" = "normal" ]; then
         log "CATALOG: previous subscription retained"
 fi
 
-if [ "$MODE" != "--recheck" ]; then
-    notify_nightly
-fi
+case "$MODE" in normal|--force) notify_nightly ;; esac
 
 exit 0

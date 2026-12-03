@@ -192,7 +192,43 @@ print(epoch if sys.argv[1]=='+%s' else time.strftime(sys.argv[1][1:],time.localt
         self.assertNotEqual(result.returncode,0)
         self.assertFalse((self.cache.parent/'nightly-last-date').exists())
         self.assertEqual((self.cache.parent/'nightly-retry').read_text().strip(),'1767312000')
-        self.assertFalse(any('/router/' in call or '/configs' in call for call in self.state()['calls']))
+        self.assertFalse(any('/router/' in call or '/configs' in call for call in self.state().get('calls', [])))
+
+    def test_night_benchmarks_cached_subscription_and_publishes(self):
+        self.clock(1767312000)
+        self.set_state(refresh_route='cached')
+        result = self.run_optimizer()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.state()['calls']
+        self.assertTrue(any('/healthcheck?' in call for call in calls))
+        self.assertTrue(any('bytes=5242880' in call for call in calls))
+        self.assertEqual(self.state()['current'], 'b')
+        self.assertTrue(self.statefile.with_suffix('.catalog').exists())
+        self.assertIn('refresh=cached', (self.cache.parent/'speed-cache.meta').read_text())
+        bot = self.bot()
+        bot.update(SPEED_CACHE=str(self.cache), SPEED_META=str(self.cache.parent/'speed-cache.meta'))
+        self.assertIn('использована сохранённая подписка', bot['speedcache_report_html']('test'))
+
+    def test_setsubscription_keeps_auth_and_passes_url_only_on_stdin(self):
+        bot = self.bot()
+        replies = []
+        bot['send_message'] = lambda chat, text: replies.append(text)
+        bot['Thread'] = lambda target, args, daemon: types.SimpleNamespace(start=lambda: target(*args))
+        secret = 'https://example.invalid/clash?token=PRIVATE_SUBSCRIPTION'
+        result = subprocess.CompletedProcess([], 3)
+        with patch('subprocess.run', return_value=result) as run:
+            message = {'from': {'id': 999}, 'chat': {'id': 123, 'type': 'private'}, 'text': '/setsubscription ' + secret}
+            bot['process_message'](message)
+            message['from']['id'] = 123
+            message['chat']['type'] = 'group'
+            bot['process_message'](message)
+            run.assert_not_called()
+            message['chat']['type'] = 'private'
+            bot['process_message'](message)
+            self.assertEqual(run.call_args.args, ([bot['OPTIMIZER_SCRIPT'], '--set-subscription'],))
+            self.assertEqual(run.call_args.kwargs['input'], (secret + '\n').encode())
+        self.assertNotIn(secret, '\n'.join(replies))
+        self.assertIn('Прежняя подписка сохранена', replies[-1])
 
     def test_ruleset_rejects_unknown_structure_without_writes(self):
         bot=self.bot()

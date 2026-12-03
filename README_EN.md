@@ -1,9 +1,9 @@
-# VPN Optimizer 3.0
+# VPN Optimizer 3.0.1
 
 **English** · [Русский](README_RU.md)
 
-VPN Optimizer uses an existing Mihomo subscription on a router running XKeen and Entware. The nightly optimizer refreshes the provider, measures latency and throughput, and selects a server. The watchdog checks connectivity and sustained speed, and tests alternatives through the separate `TEST` selector while client traffic continues to use `XEOVO`.
+VPN Optimizer uses an existing Mihomo subscription on a router running XKeen and Entware. The nightly optimizer tries the working VPN first, then a direct download, and falls back to the last saved subscription. It measures latency and throughput, selects a server, and refreshes the optional client catalog from fresh results. The watchdog checks connectivity and sustained speed, and tests alternatives through the separate `TEST` selector while client traffic continues to use `XEOVO`.
 
-An optional Telegram bot provides reports, speed and switching commands, local server exclusions, and management of a dedicated domain rule provider.
+An optional Telegram bot provides reports, speed and switching commands, local server exclusions, and management of a dedicated domain rule provider. `/setsubscription <URL>` validates and replaces the Clash subscription, then runs a complete optimization.
 
 [Installation](INSTALL_EN.md) · [MIT license](LICENSE)

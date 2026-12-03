@@ -44,6 +44,7 @@ class InstallTests(baseline.Fixture, unittest.TestCase):
             self.assertEqual((self.opt/'etc/init.d'/service).stat().st_mode & 0o777,0o755)
         for module in ('common.py','mihomo.py','preflight.py'):
             self.assertTrue((self.opt/'lib/vpn-optimizer'/module).is_file())
+        self.assertTrue((self.opt/'lib/vpn-optimizer/subscription.py').is_file())
         for name in ('INSTALL_RU.md','INSTALL_EN.md'):
             doc=(baseline.SOURCES/name).read_text()
             self.assertEqual(doc.count('*/10 * * * * /opt/bin/vpn-optimize.sh # vpn-optimizer'),1)
@@ -131,6 +132,8 @@ class InstallTests(baseline.Fixture, unittest.TestCase):
             if args[0]=='date':return subprocess.CompletedProcess(args,0,stdout='2026-01-02 03 '+offset+'\n')
             if args[0]=='curl':return subprocess.CompletedProcess(args,0,stdout=b'gateway.discord.gg')
             if args[0]=='pidof':return subprocess.CompletedProcess(args,0)
+            if args[0]=='/opt/sbin/yq':
+                return subprocess.CompletedProcess(args,0,stdout=b'{"type":"file","path":"./providers/testing.yaml","url":"https://example.invalid/clash"}')
             raise AssertionError('Unexpected process')
         with patch('shutil.which',return_value='/mock/tool'), \
                 patch('os.geteuid',return_value=0), patch.object(Path,'is_file',return_value=True), \

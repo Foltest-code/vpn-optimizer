@@ -102,9 +102,12 @@ def build_catalog(config, seed):
         raise CatalogError("initial catalog already exists")
     meta = dict(line.split("=", 1) for line in (STATE / "speed-cache.meta").read_text().splitlines())
     run_kinds = ("nightly", "force") if seed else ("nightly",)
-    if meta["version"] != "3.0" or meta["refresh"] != "ok" or meta["run_kind"] not in run_kinds:
+    legacy = seed and meta["version"] == "3.0" and meta["refresh"] == "ok"
+    current = meta["version"] == "3.0.1" and meta["refresh"] in ("vpn", "direct", "cached")
+    if not (legacy or current) or meta["run_kind"] not in run_kinds:
         raise CatalogError("a completed full optimization is required")
     epoch = int(meta["epoch"])
+    started = 1 if legacy else int(meta["started_epoch"])
     if CATALOG.exists():
         previous = json.loads(CATALOG.read_bytes())
         if previous["date"] >= meta["date"] or previous["epoch"] >= epoch:
@@ -118,7 +121,7 @@ def build_catalog(config, seed):
         name = server_name(identifier)
         delay_ms, speed_mbit_s, measured = int(delay), float(speed), int(checked_at)
         if (name in results or not math.isfinite(speed_mbit_s) or speed_mbit_s <= 0
-                or delay_ms <= 0 or not 0 < measured <= epoch):
+                or delay_ms <= 0 or not 0 < started <= measured <= epoch):
             raise CatalogError("invalid or duplicate benchmark result")
         results[name] = {
             "category": category, "speed_mbit_s": speed_mbit_s, "delay_ms": delay_ms,
