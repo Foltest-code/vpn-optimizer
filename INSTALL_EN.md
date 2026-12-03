@@ -24,6 +24,6 @@ The sample uses 03:00 router-local time. Set `NIGHT_TZ=MSK-3` for fixed Moscow t
 
 Upgrade between scheduled runs. Stop the watchdog and Telegram services, apply the local provider configuration using the normal XKeen procedure, install the files, and restart both services after preflight. Keep the existing publishing service and HTTPS route. A successful scheduled run refreshes the enabled client catalog even when it uses the last saved subscription.
 
-In an authorized private Telegram chat, `/setsubscription <URL>` accepts an HTTPS Clash URL, checks the response before applying it, and runs a complete optimization. The bot uses the existing optimizer and watchdog locks and keeps the previous link and provider if validation or application fails.
+In an authorized private Telegram chat, `/getsubscription` returns the full source URL from the Mihomo configuration in a copyable block. `/setsubscription <URL>` accepts an HTTPS Clash URL, checks the response before applying it, and runs a complete optimization. For Xeovo, copy the link for Clash Verge Rev (Windows) or Clash Meta (Android) from your Xeovo account. The bot uses the existing optimizer and watchdog locks and keeps the previous link and provider if validation or application fails.
 
 To disable Optimizer, stop its services and remove its own crontab entry. To roll back the Mihomo settings, restore and apply the previously verified config.

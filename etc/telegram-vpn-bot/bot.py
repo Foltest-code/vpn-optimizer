@@ -33,6 +33,9 @@ MIHOMO = Mihomo(CONFIG)
 TG_PROXY = CONFIG["PROXY_URL"]
 WATCHDOG_SCRIPT = "/opt/bin/vpn-watchdog.sh"
 OPTIMIZER_SCRIPT = "/opt/bin/vpn-optimize.sh"
+XEOVO_SUBSCRIPTION_HINT = (
+    "Для Xeovo выбери в личном кабинете ссылку для Clash Verge Rev (Windows) или Clash Meta (Android)."
+)
 
 SPEED_DIR = "/opt/var/lib/vpn-optimizer"
 SPEED_CACHE = SPEED_DIR + "/speed-cache.tsv"
@@ -90,7 +93,7 @@ def telegram(method, data=None, timeout=65):
     return result["result"]
 
 
-def send_message(chat_id, text, parse_mode=None):
+def send_message(chat_id, text, parse_mode=None, *, disable_preview=False):
     data = {
         "chat_id": str(chat_id),
         "text": text,
@@ -98,6 +101,8 @@ def send_message(chat_id, text, parse_mode=None):
 
     if parse_mode:
         data["parse_mode"] = parse_mode
+    if disable_preview:
+        data["link_preview_options"] = json.dumps({"is_disabled": True})
 
     telegram(
         "sendMessage",
@@ -262,6 +267,19 @@ def run_speed_recheck():
     return result.returncode, output
 
 
+def get_subscription(chat_id):
+    from subscription import ApplyError, provider_config, validate_url
+
+    try:
+        _, url, _ = provider_config(CONFIG)
+        validate_url(url)
+    except (ApplyError, OSError, ValueError, subprocess.SubprocessError):
+        send_message(chat_id, "Не удалось прочитать URL исходной подписки из конфигурации Mihomo.")
+        return
+
+    send_message(chat_id, f"<pre>{html.escape(url)}</pre>", parse_mode="HTML", disable_preview=True)
+
+
 def set_subscription(chat_id, url):
     try:
         result = subprocess.run(
@@ -272,7 +290,8 @@ def set_subscription(chat_id, url):
             0: "Подписка заменена. Полная оптимизация завершена.",
             1: "Полная оптимизация завершилась с ошибкой. Проверь журнал VPN Optimizer.",
             2: "VPN Optimizer занят. Повтори команду после завершения проверки.",
-            3: "Некорректная или недоступная Clash-подписка. Прежняя подписка сохранена.",
+            3: "Некорректная или недоступная Clash-подписка. Прежняя подписка сохранена.\n"
+               + XEOVO_SUBSCRIPTION_HINT,
             4: "Не удалось проверить группу XEOVO или TEST. Прежняя подписка сохранена.",
             5: "Не удалось применить подписку в Mihomo. Прежняя подписка сохранена.",
             6: "Ошибка восстановления провайдера Mihomo. Проверь журнал VPN Optimizer.",
@@ -626,7 +645,9 @@ VPN Optimizer:
 /recheck — проверить скорость до 18 кандидатов с сохранёнными задержками и при необходимости переключиться. Во время теста VPN-маршрутизация клиентов временно отключена
 /switch — перейти на лучшую альтернативу из сохранённой статистики без нового замера; HTTPS-проверка и возврат при неудаче
 /speedcache — показать последнее сохранённое измерение
+/getsubscription — показать ссылку на исходную подписку для копирования
 /setsubscription <URL> — проверить и заменить Clash-подписку, затем выполнить полную оптимизацию
+{XEOVO_SUBSCRIPTION_HINT}
 /exclude — исключить текущий сервер и выбрать новый
 /excluded — показать исключённые серверы
 /restore N — вернуть сервер №N из списка исключённых
@@ -922,6 +943,10 @@ def process_message(message):
 
     if text in ("/start", "/help", "/?"):
         send_message(chat_id, HELP_TEXT)
+        return
+
+    if text == "/getsubscription":
+        get_subscription(chat_id)
         return
 
     command, _, argument = text.partition(" ")

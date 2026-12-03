@@ -209,6 +209,40 @@ print(epoch if sys.argv[1]=='+%s' else time.strftime(sys.argv[1][1:],time.localt
         bot.update(SPEED_CACHE=str(self.cache), SPEED_META=str(self.cache.parent/'speed-cache.meta'))
         self.assertIn('использована сохранённая подписка', bot['speedcache_report_html']('test'))
 
+    def test_getsubscription_returns_source_url_only_in_authorized_private_chat(self):
+        bot = self.bot()
+        source = 'https://example.invalid/clash?token=private&format=meta'
+        reader = types.SimpleNamespace(
+            ApplyError=RuntimeError,
+            provider_config=lambda config: ('provider', source, self.conf),
+            validate_url=lambda url: None,
+        )
+        replies = []
+        with patch.dict(sys.modules, {'subscription': reader}), \
+                patch.dict(bot, {'telegram': lambda *args, **kwargs: replies.append(args)}), \
+                patch.object(reader, 'provider_config', wraps=reader.provider_config) as read:
+            message = {'from': {'id': 999}, 'chat': {'id': 123, 'type': 'private'}, 'text': '/getsubscription'}
+            bot['process_message'](message)
+            message['from']['id'] = 123
+            message['chat']['type'] = 'group'
+            bot['process_message'](message)
+            read.assert_not_called()
+            self.assertEqual(replies, [])
+            message['chat']['type'] = 'private'
+            bot['process_message'](message)
+            read.assert_called_once_with(bot['CONFIG'])
+            method, payload = replies[-1]
+            self.assertEqual(method, 'sendMessage')
+            self.assertEqual(payload['chat_id'], '123')
+            self.assertEqual(payload['text'], '<pre>' + source.replace('&', '&amp;') + '</pre>')
+            self.assertEqual(payload['parse_mode'], 'HTML')
+            self.assertEqual(json.loads(payload['link_preview_options']), {'is_disabled': True})
+
+            read.side_effect = RuntimeError(source)
+            bot['process_message'](message)
+            self.assertIn('Не удалось прочитать', replies[-1][1]['text'])
+            self.assertNotIn(source, replies[-1][1]['text'])
+
     def test_setsubscription_keeps_auth_and_passes_url_only_on_stdin(self):
         bot = self.bot()
         replies = []
@@ -229,6 +263,10 @@ print(epoch if sys.argv[1]=='+%s' else time.strftime(sys.argv[1][1:],time.localt
             self.assertEqual(run.call_args.kwargs['input'], (secret + '\n').encode())
         self.assertNotIn(secret, '\n'.join(replies))
         self.assertIn('Прежняя подписка сохранена', replies[-1])
+        for name in ('Clash Verge Rev (Windows)', 'Clash Meta (Android)'):
+            self.assertIn(name, replies[-1])
+            self.assertIn(name, bot['HELP_TEXT'])
+        self.assertIn('/getsubscription', bot['HELP_TEXT'])
 
     def test_ruleset_rejects_unknown_structure_without_writes(self):
         bot=self.bot()
