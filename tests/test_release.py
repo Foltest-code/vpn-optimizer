@@ -209,6 +209,30 @@ print(epoch if sys.argv[1]=='+%s' else time.strftime(sys.argv[1][1:],time.localt
         bot.update(SPEED_CACHE=str(self.cache), SPEED_META=str(self.cache.parent/'speed-cache.meta'))
         self.assertIn('использована сохранённая подписка', bot['speedcache_report_html']('test'))
 
+    def test_catalog_failure_is_reported_without_failing_nightly_optimization(self):
+        self.clock(1767312000)
+        (self.lib/'catalog-update.py').write_text('raise SystemExit(1)\n')
+        marker = self.base/'catalog-report'
+        notify = self.base/'nonexistent_bot'
+        notify.write_text('#!/bin/sh\nprintf "%s" "$VPN_OPTIMIZER_CATALOG_RETAINED" > "' + str(marker) + '"\n')
+        notify.chmod(0o755)
+
+        result = self.run_optimizer()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.state()['current'], 'b')
+        self.assertEqual(marker.read_text(), '1')
+        log = (self.opt/'var/log/vpn-watchdog.log').read_text()
+        self.assertIn('CATALOG: previous subscription retained', log)
+
+        bot = self.bot()
+        reports = []
+        with patch.dict(os.environ, {'VPN_OPTIMIZER_CATALOG_RETAINED': marker.read_text()}), \
+                patch.dict(bot, {'ALLOWED_USERS': {123},
+                                 'speedcache_report_html': lambda title: 'Ночная оптимизация',
+                                 'send_message': lambda chat_id, message, **kwargs: reports.append(message)}):
+            self.assertTrue(bot['notify_nightly_report']())
+        self.assertIn('Ошибка обновления внешней подписки. Прежняя подборка сохранена.', reports[0])
+
     def test_getsubscription_returns_source_url_only_in_authorized_private_chat(self):
         bot = self.bot()
         source = 'https://example.invalid/clash?token=private&format=meta'

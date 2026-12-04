@@ -1,5 +1,6 @@
 import importlib.util
 import json
+from pathlib import Path
 import subprocess
 import sys
 import unittest
@@ -31,7 +32,7 @@ class SubscriptionTests(baseline.Fixture, unittest.TestCase):
         self.api.current.return_value = 'na'
         self.old_url = 'https://example.invalid/clash?token=old'
         self.new_url = 'https://example.invalid/clash?token=new'
-        self.config = {'PROXY_URL': 'http://127.0.0.1:11000'}
+        self.config = {'PROVIDER': 'xeovo', 'PROXY_URL': 'http://127.0.0.1:11000'}
         self.layout = patch.object(self.module, 'provider_config', return_value=('provider', self.old_url, self.provider_file))
         self.layout.start()
         self.addCleanup(self.layout.stop)
@@ -39,7 +40,10 @@ class SubscriptionTests(baseline.Fixture, unittest.TestCase):
     def test_routes_are_tried_in_order_then_saved_provider_used(self):
         with patch.object(self.module, 'download', side_effect=[ValueError(), (b'new provider', {'a'})]) as download:
             self.assertEqual(self.module.refresh(self.config, self.api), 'direct')
-            self.assertEqual(download.call_args_list, [call(self.old_url, self.config['PROXY_URL']), call(self.old_url, None)])
+            self.assertEqual(download.call_args_list, [
+                call(self.old_url, self.config['PROXY_URL'], xeovo=True),
+                call(self.old_url, None, xeovo=True),
+            ])
         self.assertEqual(self.provider_file.read_bytes(), b'new provider')
         self.api.reload_provider.reset_mock()
         with patch.object(self.module, 'download', side_effect=ValueError), \
@@ -47,6 +51,64 @@ class SubscriptionTests(baseline.Fixture, unittest.TestCase):
             self.assertEqual(self.module.refresh(self.config, self.api), 'cached')
         self.api.reload_provider.assert_not_called()
         self.assertEqual(self.provider_file.read_bytes(), b'new provider')
+
+    def test_xeovo_download_only_fills_missing_reality_option_before_validation(self):
+        key = 'support-x25519mlkem768'
+        nodes = [
+            {'name': 'a', 'type': 'vless', 'reality-opts': {'public-key': 'test', 'short-id': ''}},
+            {'name': 'b', 'type': 'vless', 'reality-opts': {'public-key': 'test', key: False}},
+            {'name': 'c', 'type': 'vless', 'reality-opts': {'public-key': 'test', key: True}},
+            {'name': 'd', 'type': 'vless', 'tls': True},
+            {'name': 'e', 'type': 'ss', 'reality-opts': {'public-key': 'test'}},
+        ]
+        expected = [{**nodes[0], 'reality-opts': {**nodes[0]['reality-opts'], key: True}}, *nodes[1:]]
+
+        for route, xeovo in ((self.config['PROXY_URL'], True), (None, True), (None, False)):
+            with self.subTest(route=route, xeovo=xeovo):
+                def run(command, data=None, timeout=15):
+                    if command[0] == '/opt/bin/curl':
+                        Path(command[command.index('--output') + 1]).write_bytes(b'synthetic Clash response')
+                        return b'200'
+                    if command[0] == self.module.YQ:
+                        return json.dumps(nodes).encode()
+                    self.assertEqual(command[0], self.module.MIHOMO)
+                    self.assertEqual(json.loads(Path(command[-1]).read_bytes())['proxies'],
+                                     expected if xeovo else nodes)
+                    return b''
+
+                with patch.object(self.module, 'run', side_effect=run):
+                    payload, names = self.module.download(self.old_url, route, xeovo=xeovo)
+                self.assertEqual(json.loads(payload)['proxies'], expected if xeovo else nodes)
+                self.assertEqual(names, {node['name'] for node in nodes})
+
+    def test_saved_xeovo_provider_migrates_once_and_rolls_back_when_reload_fails(self):
+        key = 'support-x25519mlkem768'
+        original = json.dumps({'proxies': [
+            {'name': 'a', 'type': 'vless', 'reality-opts': {'public-key': 'test'}},
+        ]}).encode()
+        self.provider_file.write_bytes(original)
+
+        def run(command, data=None):
+            if command[0] == self.module.YQ:
+                return json.dumps(json.loads(data)['proxies']).encode()
+            self.assertEqual(command[0], self.module.MIHOMO)
+            self.assertTrue(json.loads(Path(command[-1]).read_bytes())['proxies'][0]['reality-opts'][key])
+            return b''
+
+        with patch.object(self.module, 'download', side_effect=ValueError), \
+                patch.object(self.module, 'run', side_effect=run):
+            self.api.reload_provider.side_effect = [RuntimeError, None]
+            with self.assertRaises(RuntimeError):
+                self.module.refresh(self.config, self.api)
+            self.assertEqual(self.provider_file.read_bytes(), original)
+            self.assertEqual(self.api.select.call_args_list, [call('na', test=False), call('na', test=True)])
+            self.api.reload_provider.reset_mock(side_effect=True)
+            self.assertEqual(self.module.refresh(self.config, self.api), 'cached')
+            saved = self.provider_file.read_bytes()
+            self.assertTrue(json.loads(saved)['proxies'][0]['reality-opts'][key])
+            self.assertEqual(self.module.refresh(self.config, self.api), 'cached')
+            self.api.reload_provider.assert_called_once()
+            self.assertEqual(self.provider_file.read_bytes(), saved)
 
     def test_rejected_links_preserve_files_and_selector(self):
         with patch.object(self.module, 'download', side_effect=ValueError) as download:
@@ -94,3 +156,22 @@ class SubscriptionTests(baseline.Fixture, unittest.TestCase):
             catalog.build_catalog({'PROVIDER': 'testing'}, seed=False)
         published = json.loads(catalog.CATALOG.read_bytes())['nodes']
         self.assertEqual([(node['config']['name'], node['checked_at']) for node in published], [('a', 150)])
+
+    def test_reality_candidate_leaves_published_catalog_intact(self):
+        catalog = load_module('catalog-update.py')
+        catalog.STATE = catalog.PROVIDERS = self.base
+        catalog.CATALOG = self.base / 'catalog.json'
+        published = b'{"date":"2026-12-03","epoch":90,"nodes":[]}'
+        catalog.CATALOG.write_bytes(published)
+        (self.base / 'speed-cache.meta').write_text(
+            'version=3.0.2\nrefresh=vpn\nrun_kind=nightly\n'
+            'started_epoch=100\nepoch=200\ndate=2026-12-04\ngood=1\nreserve=0\n'
+        )
+        (self.base / 'speed-cache.tsv').write_text('na\t100\t25\tGOOD\t150\t1\n')
+        nodes = [{'name': 'a', 'type': 'vless', 'server': 'example.invalid', 'port': 443,
+                  'reality-opts': {'public-key': 'test', 'support-x25519mlkem768': True}}]
+        result = subprocess.CompletedProcess([], 0, stdout=json.dumps(nodes).encode())
+        with patch('subprocess.run', return_value=result):
+            with self.assertRaisesRegex(catalog.CatalogError, 'cannot be encoded without loss'):
+                catalog.build_catalog({'PROVIDER': 'xeovo'}, seed=False)
+        self.assertEqual(catalog.CATALOG.read_bytes(), published)

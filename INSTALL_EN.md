@@ -1,4 +1,4 @@
-# Install VPN Optimizer 3.0.1
+# Install VPN Optimizer 3.0.2
 
 The router needs a working XKeen and Mihomo setup, an existing Mihomo proxy provider, root access, Entware under `/opt`, Python 3, curl, cron, and yq v4 at `/opt/sbin/yq`. The tested Mihomo version is 1.19.34.
 
@@ -23,6 +23,8 @@ Start `/opt/etc/init.d/S99telegram-vpn-bot` after configuring the bot. Append th
 The sample uses 03:00 router-local time. Set `NIGHT_TZ=MSK-3` for fixed Moscow time. Use `/opt/bin/vpn-optimize.sh --force` to refresh and run a complete cycle now. Logs are in `/opt/var/log/vpn-watchdog.log`.
 
 Upgrade between scheduled runs. Stop the watchdog and Telegram services, apply the local provider configuration using the normal XKeen procedure, install the files, and restart both services after preflight. Keep the existing publishing service and HTTPS route. A successful scheduled run refreshes the enabled client catalog even when it uses the last saved subscription.
+
+For an existing 3.0.1 installation, keep its file-backed Mihomo provider and back up the installed Optimizer files and provider cache. Version 3.0.2 adds `reality-opts.support-x25519mlkem768: true` to VLESS + REALITY profiles of provider `xeovo` before validation. It preserves any explicit provider value. The first offline refresh also processes an older cache before applying it. If a selected REALITY profile cannot be exported, the nightly report records the failure and the published catalog stays available.
 
 In an authorized private Telegram chat, `/getsubscription` returns the full source URL from the Mihomo configuration in a copyable block. `/setsubscription <URL>` accepts an HTTPS Clash URL, checks the response before applying it, and runs a complete optimization. For Xeovo, copy the link for Clash Verge Rev (Windows) or Clash Meta (Android) from your Xeovo account. The bot uses the existing optimizer and watchdog locks and keeps the previous link and provider if validation or application fails.
 

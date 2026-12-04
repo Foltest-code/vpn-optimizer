@@ -1,6 +1,6 @@
 #!/bin/sh
 export PATH="${PATH:+$PATH:}/opt/bin:/opt/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
-# VPN Optimizer nightly optimizer v3.0.1
+# VPN Optimizer nightly optimizer v3.0.2
 
 # Настройки роутера хранятся только в локальном конфигурационном файле.
 umask 077
@@ -62,6 +62,7 @@ RESERVE_MBPS=8
 HAVE_WDLOCK=0
 ORIGIN=""
 MODE="${1:-normal}"
+CATALOG_RETAINED=0
 
 case "$MODE" in
     --recheck)
@@ -131,7 +132,7 @@ notify_nightly()
     [ "$MODE" = "--recheck" ] && return 0
     [ -x "$BOT" ] || return 0
 
-    if ! "$BOT" --notify-nightly >> "$LOG" 2>&1; then
+    if ! VPN_OPTIMIZER_CATALOG_RETAINED="$CATALOG_RETAINED" "$BOT" --notify-nightly >> "$LOG" 2>&1; then
         log "$LABEL WARNING: Telegram report failed"
         return 1
     fi
@@ -860,7 +861,7 @@ DELAY_OK=$(awk '$2 > 0 {n++} END {print n+0}' "$DELAYFILE" 2>/dev/null)
 FINISHED_LOCAL="$(night_date '+%d.%m.%Y %H:%M %z') ($NIGHT_TZ)"
 
 cat > "$SPEEDMETA.tmp" <<META
-version=3.0.1
+version=3.0.2
 run_kind=$RUN_KIND
 date=$TODAY
 finished_local=$FINISHED_LOCAL
@@ -891,8 +892,10 @@ FINAL_CLASS=$(awk -v s="$BEST" '$1==s {print $4}' "$SPEEDCACHE")
 log "$LABEL OK: selected $BEST (${FINAL_DELAY}ms, ${FINAL_SPEED}Mbit/s, $FINAL_CLASS); tested=$SPEED_TESTED good=$GOOD_COUNT reserve=$RESERVE_COUNT slow=$SLOW_COUNT"
 
 if [ "$MODE" = "normal" ]; then
-    /opt/bin/python3 /opt/lib/vpn-optimizer/catalog-update.py update >> "$LOG" 2>&1 ||
+    if ! /opt/bin/python3 /opt/lib/vpn-optimizer/catalog-update.py update >> "$LOG" 2>&1; then
+        CATALOG_RETAINED=1
         log "CATALOG: previous subscription retained"
+    fi
 fi
 
 case "$MODE" in normal|--force) notify_nightly ;; esac

@@ -70,7 +70,29 @@ def read_nodes(raw):
     return proxies, names
 
 
-def download(url, proxy):
+def enable_xeovo_reality(proxies):
+    changed = False
+    for node in proxies:
+        reality = node.get("reality-opts")
+        if node.get("type") != "vless" or not isinstance(reality, dict) or not reality:
+            continue
+        if "support-x25519mlkem768" not in reality:
+            reality["support-x25519mlkem768"] = True
+            changed = True
+    return changed
+
+
+def validated_payload(proxies, path, source_url):
+    data = json.dumps({"proxies": proxies}, ensure_ascii=False, allow_nan=False).encode() + b"\n"
+    # The config test parses static proxies without initializing file providers.
+    if source_url and source_url.encode() in data:
+        raise ValueError("Subscription URL occurs in proxy data")
+    path.write_bytes(data)
+    run([MIHOMO, "-t", "-d", str(path.parent), "-f", str(path)])
+    return data
+
+
+def download(url, proxy, *, xeovo):
     validate_url(url)
     route = ["--proxy", proxy, "--noproxy", ""] if proxy else ["--noproxy", "*"]
     with tempfile.TemporaryDirectory(prefix="vpn-subscription.") as directory:
@@ -85,13 +107,9 @@ def download(url, proxy):
         if status != b"200" or response.stat().st_size > MAX_SIZE:
             raise ValueError("Invalid subscription response")
         proxies, names = read_nodes(response.read_bytes())
-        data = json.dumps({"proxies": proxies}, ensure_ascii=False, allow_nan=False).encode()
-        # The config test parses static proxies without initializing file providers.
-        if url.encode() in data:
-            raise ValueError("Subscription URL occurs in proxy data")
-        response.write_bytes(data)
-        run([MIHOMO, "-t", "-d", directory, "-f", str(response)])
-        return data + b"\n", names
+        if xeovo:
+            enable_xeovo_reality(proxies)
+        return validated_payload(proxies, response, url), names
 
 
 def check_groups(api, names):
@@ -114,9 +132,10 @@ def refresh(config, api, new_url=None):
             raise SubscriptionError("new subscription URL is invalid") from None
 
     expression, old_url, cache = provider_config(config)
+    xeovo = config["PROVIDER"].lower() == "xeovo"
     for route, proxy in (("vpn", config["PROXY_URL"]), ("direct", None)):
         try:
-            payload, names = download(old_url if new_url is None else new_url, proxy)
+            payload, names = download(old_url if new_url is None else new_url, proxy, xeovo=xeovo)
         except (OSError, ValueError, subprocess.SubprocessError):
             continue
         break
@@ -124,11 +143,15 @@ def refresh(config, api, new_url=None):
         if new_url is not None:
             raise SubscriptionError("new subscription could not be downloaded or validated")
         try:
-            _, names = read_nodes(cache.read_bytes())
+            proxies, names = read_nodes(cache.read_bytes())
         except (OSError, ValueError, subprocess.SubprocessError):
             raise SubscriptionError("both downloads failed and no valid saved subscription is available") from None
-        check_groups(api, names)
-        return "cached"
+        route = "cached"
+        if not xeovo or not enable_xeovo_reality(proxies):
+            check_groups(api, names)
+            return route
+        with tempfile.TemporaryDirectory(prefix="vpn-subscription.") as directory:
+            payload = validated_payload(proxies, Path(directory) / "provider.yaml", old_url)
 
     updated = None
     if new_url is not None and new_url != old_url:

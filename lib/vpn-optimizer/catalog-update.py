@@ -103,7 +103,7 @@ def build_catalog(config, seed):
     meta = dict(line.split("=", 1) for line in (STATE / "speed-cache.meta").read_text().splitlines())
     run_kinds = ("nightly", "force") if seed else ("nightly",)
     legacy = seed and meta["version"] == "3.0" and meta["refresh"] == "ok"
-    current = meta["version"] == "3.0.1" and meta["refresh"] in ("vpn", "direct", "cached")
+    current = meta["version"] in ("3.0.1", "3.0.2") and meta["refresh"] in ("vpn", "direct", "cached")
     if not (legacy or current) or meta["run_kind"] not in run_kinds:
         raise CatalogError("a completed full optimization is required")
     epoch = int(meta["epoch"])

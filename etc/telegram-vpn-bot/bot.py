@@ -1,5 +1,5 @@
 #!/opt/bin/python3
-# VPN Optimizer Telegram bot v3.0.1
+# VPN Optimizer Telegram bot v3.0.2
 
 import html
 import json
@@ -605,6 +605,9 @@ def notify_nightly_report():
         return notify_allowed_users(
             "VPN Optimizer: ночная оптимизация завершилась без speed-cache."
         )
+
+    if os.environ.get("VPN_OPTIMIZER_CATALOG_RETAINED") == "1":
+        report += "\n\nОшибка обновления внешней подписки. Прежняя подборка сохранена."
 
     ok = True
 
