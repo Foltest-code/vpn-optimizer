@@ -1,4 +1,4 @@
-# Install VPN Optimizer 3.0.2
+# Install VPN Optimizer 3.0.3
 
 The router needs a working XKeen and Mihomo setup, an existing Mihomo proxy provider, root access, Entware under `/opt`, Python 3, curl, cron, and yq v4 at `/opt/sbin/yq`. The tested Mihomo version is 1.19.34.
 
@@ -24,7 +24,9 @@ The sample uses 03:00 router-local time. Set `NIGHT_TZ=MSK-3` for fixed Moscow t
 
 Upgrade between scheduled runs. Stop the watchdog and Telegram services, apply the local provider configuration using the normal XKeen procedure, install the files, and restart both services after preflight. Keep the existing publishing service and HTTPS route. A successful scheduled run refreshes the enabled client catalog even when it uses the last saved subscription.
 
-For an existing 3.0.1 installation, keep its file-backed Mihomo provider and back up the installed Optimizer files and provider cache. Version 3.0.2 adds `reality-opts.support-x25519mlkem768: true` to VLESS + REALITY profiles of provider `xeovo` before validation. It preserves any explicit provider value. The first offline refresh also processes an older cache before applying it. If a selected REALITY profile cannot be exported, the nightly report records the failure and the published catalog stays available.
+For an existing 3.0.1 installation, keep its file-backed Mihomo provider and back up the installed Optimizer files and provider cache. The Xeovo refresh adds `reality-opts.support-x25519mlkem768: true` to VLESS + REALITY profiles before validation when the provider omits the setting. The first offline refresh also processes an older cache before applying it.
+
+To upgrade from 3.0.2, back up `vpn-optimize.sh`, `catalog-update.py`, and the published `catalog.json`. After installing 3.0.3, run `/opt/bin/python3 /opt/lib/vpn-optimizer/catalog-update.py publish-latest` to publish the latest confirmed full benchmark. Scheduled publishing still runs after a successful nightly optimization. TCP REALITY links carry the measured Mihomo profile's connection fields. Xray negotiates the hybrid key exchange itself. A catalog build failure preserves the existing publication and appears in the nightly report.
 
 In an authorized private Telegram chat, `/getsubscription` returns the full source URL from the Mihomo configuration in a copyable block. `/setsubscription <URL>` accepts an HTTPS Clash URL, checks the response before applying it, and runs a complete optimization. For Xeovo, copy the link for Clash Verge Rev (Windows) or Clash Meta (Android) from your Xeovo account. The bot uses the existing optimizer and watchdog locks and keeps the previous link and provider if validation or application fails.
 

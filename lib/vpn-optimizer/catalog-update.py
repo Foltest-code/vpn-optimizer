@@ -24,6 +24,8 @@ LOCKS = (Path("/tmp/vpn-optimize.lock"), Path("/tmp/vpn-watchdog.lock"))
 CATALOG = STATE / "catalog.json"
 COMMON_FIELDS = {"name", "type", "server", "port", "udp"}
 TLS_WS_FIELDS = {"uuid", "tls", "servername", "network", "ws-opts"}
+REALITY_FIELDS = {"uuid", "tls", "servername", "network", "client-fingerprint",
+                  "flow", "encryption", "reality-opts"}
 
 
 class CatalogError(Exception):
@@ -40,10 +42,11 @@ def text_field(node, key):
 def share_uri(node):
     """Encode the node shapes used by the Home Clash feed, rejecting other parameters."""
     protocol = node["type"]
+    reality = protocol == "vless" and "reality-opts" in node
     extra = {
         "hysteria2": {"password", "sni", "servername"},
         "ss": {"cipher", "password"},
-        "vless": TLS_WS_FIELDS,
+        "vless": REALITY_FIELDS if reality else TLS_WS_FIELDS,
         "vmess": TLS_WS_FIELDS | {"alterId", "cipher"},
     }.get(protocol)
     if extra is None or node.keys() - COMMON_FIELDS - extra or node.get("udp", True) is not True:
@@ -75,6 +78,9 @@ def share_uri(node):
         secret = quote(text_field(node, "password"), safe="")
         return f"hysteria2://{secret}@{address}/?{urlencode({'sni': sni}, quote_via=quote)}#{label}"
 
+    if reality:
+        return reality_uri(node, address, label)
+
     ws = node["ws-opts"]
     if node["tls"] is not True or node["network"] != "ws" or ws.keys() != {"path"}:
         raise CatalogError("only the original TLS WebSocket settings can be encoded")
@@ -97,20 +103,54 @@ def share_uri(node):
     return "vmess://" + base64.b64encode(payload.encode()).decode()
 
 
-def build_catalog(config, seed):
+def reality_uri(node, address, label):
+    if (node["tls"] is not True or node.get("network", "tcp") != "tcp"
+            or node.get("encryption", "none") not in ("", "none")):
+        raise CatalogError("only TCP with standard VLESS encryption can be exported for REALITY")
+    options = node["reality-opts"]
+    if not isinstance(options, dict) or options.keys() - {"public-key", "short-id", "support-x25519mlkem768"}:
+        raise CatalogError("unsupported REALITY options")
+    public_key = text_field(options, "public-key")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", public_key):
+        raise CatalogError("invalid REALITY public key")
+    if type(options.get("support-x25519mlkem768", False)) is not bool:
+        raise CatalogError("invalid REALITY hybrid key exchange option")
+    short_id = options.get("short-id")
+    if short_id not in (None, "") and (not isinstance(short_id, str)
+                                      or not re.fullmatch(r"(?:[a-fA-F0-9]{2}){1,8}", short_id)):
+        raise CatalogError("invalid REALITY short ID")
+    flow = node.get("flow", "")
+    if flow not in ("", "xtls-rprx-vision"):
+        raise CatalogError("unsupported VLESS REALITY flow")
+    user = str(UUID(text_field(node, "uuid")))
+    query = {
+        "encryption": "none", "security": "reality", "type": "tcp",
+        "sni": text_field(node, "servername"), "fp": text_field(node, "client-fingerprint"),
+        "pbk": public_key,
+    }
+    if short_id:
+        query["sid"] = short_id
+    if flow:
+        query["flow"] = flow
+    # Xray negotiates the hybrid key exchange itself.
+    return f"vless://{user}@{address}?{urlencode(query, quote_via=quote)}#{label}"
+
+
+def build_catalog(config, seed, *, publish_latest=False):
     if seed and CATALOG.exists():
         raise CatalogError("initial catalog already exists")
     meta = dict(line.split("=", 1) for line in (STATE / "speed-cache.meta").read_text().splitlines())
-    run_kinds = ("nightly", "force") if seed else ("nightly",)
+    run_kinds = ("nightly", "force") if seed or publish_latest else ("nightly",)
     legacy = seed and meta["version"] == "3.0" and meta["refresh"] == "ok"
-    current = meta["version"] in ("3.0.1", "3.0.2") and meta["refresh"] in ("vpn", "direct", "cached")
+    current = meta["version"] in ("3.0.1", "3.0.2", "3.0.3") and meta["refresh"] in ("vpn", "direct", "cached")
     if not (legacy or current) or meta["run_kind"] not in run_kinds:
         raise CatalogError("a completed full optimization is required")
     epoch = int(meta["epoch"])
     started = 1 if legacy else int(meta["started_epoch"])
     if CATALOG.exists():
         previous = json.loads(CATALOG.read_bytes())
-        if previous["date"] >= meta["date"] or previous["epoch"] >= epoch:
+        if (previous["epoch"] >= epoch or previous["date"] > meta["date"]
+                or (not publish_latest and previous["date"] == meta["date"])):
             return
 
     results = {}
@@ -132,6 +172,8 @@ def build_catalog(config, seed):
         raise CatalogError("benchmark cache no longer matches the completed run")
 
     source = PROVIDERS / (config["PROVIDER"] + ".yaml")
+    if publish_latest and int(source.stat().st_mtime) > min(row["checked_at"] for row in results.values()):
+        raise CatalogError("provider cache was updated after the benchmark")
     raw = subprocess.run(
         ["/opt/sbin/yq", "-o=json", ".proxies", str(source)],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=15,
@@ -202,7 +244,7 @@ def serve(token):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("update", "seed", "export", "serve"))
+    parser.add_argument("command", choices=("update", "seed", "publish-latest", "export", "serve"))
     command = parser.parse_args().command
     try:
         if command == "export":
@@ -222,11 +264,11 @@ def main():
         if enabled != "1":
             raise CatalogError("CATALOG_ENABLED must be 0 or 1")
         with ExitStack() as stack:
-            if command == "seed":
+            if command in ("seed", "publish-latest"):
                 for lock in LOCKS:
                     lock.mkdir()
                     stack.callback(lock.rmdir)
-            build_catalog(config, seed=command == "seed")
+            build_catalog(config, seed=command == "seed", publish_latest=command == "publish-latest")
     except CatalogError as error:
         print(f"CATALOG: {error}", file=sys.stderr)
         return 1

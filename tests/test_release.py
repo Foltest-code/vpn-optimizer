@@ -209,6 +209,26 @@ print(epoch if sys.argv[1]=='+%s' else time.strftime(sys.argv[1][1:],time.localt
         bot.update(SPEED_CACHE=str(self.cache), SPEED_META=str(self.cache.parent/'speed-cache.meta'))
         self.assertIn('использована сохранённая подписка', bot['speedcache_report_html']('test'))
 
+    def test_nightly_metadata_preserves_start_after_later_failed_candidate(self):
+        started = 1767312000
+        self.clock(started)
+        clock = self.mockdir/'date'
+        clock.write_text(clock.read_text().replace(
+            'print(epoch if',
+            'import json\n'
+            'with open(os.environ["VPN_OPTIMIZER_MOCK_STATE"]) as state_file:\n'
+            '    elapsed = sum(json.load(state_file).get("counts", {}).values())\n'
+            'print(epoch + elapsed if'))
+        self.set_state(https_fail=['d'])
+
+        result = self.run_optimizer()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        meta = dict(line.split('=', 1) for line in (self.cache.parent/'speed-cache.meta').read_text().splitlines())
+        self.assertEqual(int(meta['started_epoch']), started)
+        self.assertGreater(int(meta['epoch']), started)
+        self.assertTrue(any(line.startswith('nd\t') and '\tquick\t' in line
+                            for line in (self.cache.parent/'speed-failures.tsv').read_text().splitlines()))
+
     def test_catalog_failure_is_reported_without_failing_nightly_optimization(self):
         self.clock(1767312000)
         (self.lib/'catalog-update.py').write_text('raise SystemExit(1)\n')

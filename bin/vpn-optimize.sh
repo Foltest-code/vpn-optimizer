@@ -1,6 +1,6 @@
 #!/bin/sh
 export PATH="${PATH:+$PATH:}/opt/bin:/opt/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
-# VPN Optimizer nightly optimizer v3.0.2
+# VPN Optimizer nightly optimizer v3.0.3
 
 # Настройки роутера хранятся только в локальном конфигурационном файле.
 umask 077
@@ -507,6 +507,7 @@ night_date()
 TODAY=$(night_date '+%Y-%m-%d')
 HOUR=$(night_date '+%H')
 NOW=$(date +%s)
+STARTED_EPOCH=$NOW
 
 if [ "$MODE" = "normal" ]; then
     [ "$HOUR" = "$NIGHT_HOUR" ] || exit 0
@@ -861,12 +862,12 @@ DELAY_OK=$(awk '$2 > 0 {n++} END {print n+0}' "$DELAYFILE" 2>/dev/null)
 FINISHED_LOCAL="$(night_date '+%d.%m.%Y %H:%M %z') ($NIGHT_TZ)"
 
 cat > "$SPEEDMETA.tmp" <<META
-version=3.0.2
+version=3.0.3
 run_kind=$RUN_KIND
 date=$TODAY
 finished_local=$FINISHED_LOCAL
 epoch=$(date +%s)
-started_epoch=$NOW
+started_epoch=$STARTED_EPOCH
 delay_ok=$DELAY_OK
 delay_total=$DELAY_TOTAL
 subscription_total=$DELAY_TOTAL
