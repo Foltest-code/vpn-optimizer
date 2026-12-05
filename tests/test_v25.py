@@ -34,6 +34,9 @@ if 'discord.com/api/v10/gateway' in url:
     else:body='{"url":"wss://gateway.discord.gg"}'
 elif 'bytes=65536' in url:
     result='200 65536'
+    if current in s.get('slow_transfers', []):
+        result='200 123'
+        exit_code=28
 elif 'bytes=5242880' in url:
     speed=float(s.get('speeds',{}).get(current,10))
     result=f'200 5242880 {speed*1000000/8:.1f}'
@@ -48,6 +51,7 @@ if result is not None: print(result,end='')
 elif arg('-w') == '%{http_code}': print(code,end='')
 elif arg('-w'): print('200 65536',end='')
 elif not out:print(body,end='')
+sys.exit(locals().get('exit_code', 0))
 '''
 
 MOCK_MIHOMO = r'''import fcntl
@@ -84,7 +88,7 @@ class Opener:
             elif path.startswith('/providers/proxies/testing/') and path.endswith('/healthcheck'):
                 name = unquote(path.split('/')[4])
                 code = 200 if name in nodes else 404
-                data = {'delay': 100}
+                data = {'delay': state.get('delays', {}).get(name, 100)}
             elif path in ('/proxies/sub-test', '/proxies/test-only'):
                 key = 'current' if path.endswith('sub-test') else 'test_current'
                 if method == 'GET':
@@ -308,17 +312,24 @@ class V25Tests(Fixture, unittest.TestCase):
         self.assertIn('|na|nc|',result.stdout)
         self.assert_no_speed()
 
-    def test_two_low_speeds_triggers_existing_failover(self):
+    def test_two_low_speeds_keep_working_server(self):
         monitor=self.opt/'var'/'run'/'vpn-speed-monitor.last'
         monitor.write_text(f'na {int(time.time())-3700}\n')
         result=self.run_wd('normal',timeout=60)
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
-        self.assertEqual(self.state()['current'],'b')
-        events=self.state().get('calls',[])
-        self.assertGreaterEqual(sum('bytes=5242880' in x for x in events),3)
-        log=(self.opt/'var'/'log'/'vpn-watchdog.log').read_text()
-        self.assertIn('confirmed low speed',log)
-        self.assertIn('fresh-speed',log)
+        self.assertEqual(self.state()['current'], 'a')
+        self.assertFalse(self.state().get('selections'))
+        events = self.state()['calls']
+        self.assertEqual(sum('bytes=5242880' in call for call in events), 2)
+        log = (self.opt/'var'/'log'/'vpn-watchdog.log').read_text()
+        self.assertIn('SPEED-MONITOR ALERT', log)
+
+    def test_health_failure_can_switch_to_slow_candidate_without_speed_sample(self):
+        self.set_state(members=['a', 'b'], https_fail=['a'], speeds={'b': 0},
+                       slow_transfers=['b'])
+        result = self.run_wd('normal')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.state()['current'], 'b')
 
     def test_normal_check_skips_periodic_deep(self):
         result=self.run_wd('normal')

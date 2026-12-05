@@ -20,7 +20,7 @@ Start `/opt/etc/init.d/S99telegram-vpn-bot` after configuring the bot. Append th
 */10 * * * * /opt/bin/vpn-optimize.sh # vpn-optimizer
 ```
 
-The sample uses 03:00 router-local time. Set `NIGHT_TZ=MSK-3` for fixed Moscow time. Use `/opt/bin/vpn-optimize.sh --force` to refresh and run a complete cycle now. Logs are in `/opt/var/log/vpn-watchdog.log`.
+The sample uses 03:00 router-local time. Set `NIGHT_TZ=MSK-3` for fixed Moscow time. Use `/opt/bin/vpn-optimize.sh --force` to refresh and run a complete cycle now. Logs are in `/opt/var/log/vpn-watchdog.log`. Candidates qualify by HTTPS connectivity and data transfer. Missing latency or throughput measurements are recorded as zero. GOOD, RESERVE, and SLOW affect ranking, and the catalog includes all three classes. Low speed triggers a notification while the connection remains active.
 
 Upgrade between scheduled runs. Stop the watchdog and Telegram services, apply the local provider configuration using the normal XKeen procedure, install the files, and restart both services after preflight. Keep the existing publishing service and HTTPS route. A successful scheduled run refreshes the enabled client catalog even when it uses the last saved subscription.
 

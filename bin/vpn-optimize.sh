@@ -28,7 +28,6 @@ BOT="/opt/etc/telegram-vpn-bot/bot.py"
 
 CHECK_URL="https://discord.com/api/v10/gateway"
 DEEP_URL="https://speed.cloudflare.com/__down?bytes=65536"
-DEEP_BYTES=65536
 SPEED_URL="https://speed.cloudflare.com/__down?bytes=5242880"
 
 LOG="/opt/var/log/vpn-watchdog.log"
@@ -211,13 +210,14 @@ health_quick()
 
 health_deep()
 {
+    CURL_STATUS=0
     RESULT=$(curl --noproxy "" -x "${1:-$PROXY}" \
         --connect-timeout 5 \
         --max-time 15 \
         -sS \
         -o /dev/null \
         -w '%{http_code} %{size_download}' \
-        "$DEEP_URL" 2>/dev/null) || return 1
+        "$DEEP_URL" 2>/dev/null) || CURL_STATUS=$?
 
     CODE=${RESULT%% *}
     SIZE=${RESULT#* }
@@ -225,7 +225,9 @@ health_deep()
 
     [ "$CODE" = "200" ] || return 1
     [ -n "$SIZE" ] || return 1
-    [ "$SIZE" -ge "$DEEP_BYTES" ] 2>/dev/null
+    # An HTTPS body confirms transfer even when a slow link hits the deadline.
+    [ "$CURL_STATUS" -eq 0 ] || [ "$CURL_STATUS" -eq 28 ] || return 1
+    [ "$SIZE" -gt 0 ] 2>/dev/null
 }
 
 mark_deep_ok()
@@ -362,7 +364,10 @@ speed_test()
     BPS=${REST#* }
 
     [ -n "$BPS" ] || BPS=0
-    [ -n "$SIZE" ] || SIZE=0
+    if [ "$CODE" != "200" ] || ! [ "${SIZE%%.*}" -gt 0 ] 2>/dev/null; then
+        echo 0
+        return
+    fi
 
     MBPS=$(awk -v s="$BPS" 'BEGIN {printf "%.1f", (s * 8) / 1000000}')
 
@@ -644,7 +649,7 @@ do
     is_bad "$SERVER" && continue
 
     DELAY=$(get_delay "$SERVER")
-    [ "$DELAY" -gt 0 ] 2>/dev/null || continue
+    [ "$DELAY" -gt 0 ] 2>/dev/null || DELAY=999999
 
     INDEX=$((INDEX + 1))
     PRIORITY=0
@@ -657,7 +662,7 @@ done < "$WORK_DIR/members"
 sort "$CAND_ALL" -o "$CAND_ALL"
 
 if [ ! -s "$CAND_ALL" ]; then
-    log "$LABEL ERROR: no measurable non-Trojan candidates"
+    log "$LABEL ERROR: no eligible non-Trojan candidates"
     mark_retry
     notify_error "после delay-scan нет подходящих кандидатов"
     exit 1
@@ -694,6 +699,7 @@ do
     [ -z "$SERVER" ] && continue
 
     DELAY_NUM=$(delay_for_log "$DELAY")
+    [ "$DELAY_NUM" -ne 999999 ] || DELAY_NUM=0
 
     ATTEMPTS=$((ATTEMPTS + 1))
     [ "$ATTEMPTS" -gt "$MAX_CANDIDATE_ATTEMPTS" ] && break

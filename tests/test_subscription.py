@@ -153,20 +153,21 @@ class SubscriptionTests(baseline.Fixture, unittest.TestCase):
         catalog.CATALOG = self.base / 'catalog.json'
         (self.base / 'speed-cache.meta').write_text(
             'version=3.0.1\nrefresh=cached\nrun_kind=nightly\n'
-            'started_epoch=100\nepoch=200\ndate=2026-12-03\ngood=1\nreserve=0\n'
+            'started_epoch=100\nepoch=200\ndate=2026-12-03\ngood=1\nreserve=0\nslow=1\n'
         )
         rows = self.base / 'speed-cache.tsv'
         rows.write_text('na\t100\t25\tGOOD\t99\t1\n')
         with self.assertRaises(catalog.CatalogError):
             catalog.build_catalog({'PROVIDER': 'testing'}, seed=False)
-        rows.write_text('na\t100\t25\tGOOD\t150\t1\nnb\t1\t5\tSLOW\t150\t0\n')
+        rows.write_text('na\t100\t25\tGOOD\t150\t1\nnb\t0\t0\tSLOW\t150\t0\n')
         nodes = [{'name': 'a', 'type': 'ss', 'server': 'example.invalid', 'port': 443,
                   'cipher': 'chacha20-ietf-poly1305', 'password': 'test'}]
+        nodes.append({**REALITY_NODE, 'name': 'b'})
         result = subprocess.CompletedProcess([], 0, stdout=json.dumps(nodes).encode())
         with patch('subprocess.run', return_value=result):
             catalog.build_catalog({'PROVIDER': 'testing'}, seed=False)
         published = json.loads(catalog.CATALOG.read_bytes())['nodes']
-        self.assertEqual([(node['config']['name'], node['checked_at']) for node in published], [('a', 150)])
+        self.assertEqual([(node['config']['name'], node['checked_at']) for node in published], [('a', 150), ('b', 150)])
 
     def test_reality_uri_preserves_profile_and_omits_client_specific_fields(self):
         catalog = load_module('catalog-update.py')
@@ -221,6 +222,10 @@ class SubscriptionTests(baseline.Fixture, unittest.TestCase):
         nodes = [{**REALITY_NODE, 'name': 'a'},
                  {'name': 'b', 'type': 'ss', 'server': 'example.invalid', 'port': 443,
                   'cipher': 'chacha20-ietf-poly1305', 'password': 'test'}]
+        existing = json.loads(published)
+        existing.update(epoch=200, run_kind='force')
+        catalog.CATALOG.write_text(json.dumps(existing))
+        published = catalog.CATALOG.read_bytes()
         source = self.base / 'xeovo.yaml'
         source.write_text(json.dumps({'proxies': nodes}))
         result = subprocess.CompletedProcess([], 0, stdout=json.dumps(nodes).encode())

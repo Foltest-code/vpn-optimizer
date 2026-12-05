@@ -28,7 +28,6 @@ BOT="/opt/etc/telegram-vpn-bot/bot.py"
 CHECK_URL="https://discord.com/api/v10/gateway"
 
 DEEP_URL="https://speed.cloudflare.com/__down?bytes=65536"
-DEEP_BYTES=65536
 DEEP_INTERVAL=600
 DEEP_LAST="/opt/var/run/vpn-deep.last"
 
@@ -157,13 +156,13 @@ speed_test()
         -sS \
         -o /dev/null \
         -w '%{http_code} %{size_download} %{speed_download}' \
-        "$SPEED_URL" 2>/dev/null) || { echo 0.0; return; }
+        "$SPEED_URL" 2>/dev/null)
 
     CODE=${RESULT%% *}
     REST=${RESULT#* }
     BYTES=${REST%% *}
     BPS=${REST#* }
-    if [ "$CODE" != "200" ] || ! [ "$BYTES" -ge 65536 ] 2>/dev/null; then
+    if [ "$CODE" != "200" ] || ! [ "${BYTES%%.*}" -gt 0 ] 2>/dev/null; then
         echo 0.0
         return
     fi
@@ -358,7 +357,6 @@ monitor_current_speed()
 
         set_speed_monitor_state SLOW "$SERVER"
         echo "$SERVER $(date +%s)" > "$SPEED_MONITOR_LAST"
-        return 3
     else
         if [ "$PREVIOUS_STATE" = "SLOW" ]; then
             notify_speed_restored "$SERVER" "$SPEED2" "$DELAY_PRINT"
@@ -438,13 +436,14 @@ health_quick()
 
 health_deep()
 {
+    CURL_STATUS=0
     RESULT=$(curl --noproxy "" -x "${1:-$PROXY}" \
         --connect-timeout 5 \
         --max-time 15 \
         -sS \
         -o /dev/null \
         -w '%{http_code} %{size_download}' \
-        "$DEEP_URL" 2>/dev/null) || return 1
+        "$DEEP_URL" 2>/dev/null) || CURL_STATUS=$?
 
     CODE=${RESULT%% *}
     SIZE=${RESULT#* }
@@ -452,7 +451,9 @@ health_deep()
 
     [ "$CODE" = "200" ] || return 1
     [ -n "$SIZE" ] || return 1
-    [ "$SIZE" -ge "$DEEP_BYTES" ] 2>/dev/null
+    # An HTTPS body confirms transfer even when a slow link hits the deadline.
+    [ "$CURL_STATUS" -eq 0 ] || [ "$CURL_STATUS" -eq 28 ] || return 1
+    [ "$SIZE" -gt 0 ] 2>/dev/null
 }
 
 deep_due()
@@ -687,31 +688,18 @@ if [ "$MODE" != "--reselect" ]; then
 
     if [ "$STATUS" -eq 0 ]; then
         monitor_current_speed "$CURRENT"
-        MONITOR_STATUS=$?
-        if [ "$MONITOR_STATUS" -ne 3 ]; then
-            exit 0
-        fi
-        FAIL_REASON="speed-low"
-        log "SPEED-FAILOVER: confirmed low speed; looking for a better server"
-        # Current tunnel still works. Only accept a measured faster replacement.
-        SPEED_FAILOVER=1
-        # Do not mark working server as unavailable.
+        exit 0
     fi
 
-    if [ "$STATUS" -eq 0 ]; then
-        :
-    elif [ "$STATUS" -eq 1 ]; then
+    if [ "$STATUS" -eq 1 ]; then
         FAIL_REASON="quick-check"
         log "FAIL: $CURRENT quick-check failed twice; starting failover"
     else
         FAIL_REASON="deep-check"
         log "FAIL: $CURRENT deep-check failed twice; starting failover"
     fi
-
-    if [ "$STATUS" -ne 0 ]; then
-        mark_bad "$CURRENT"
-        day_mark_degraded "$CURRENT" "$FAIL_REASON"
-    fi
+    mark_bad "$CURRENT"
+    day_mark_degraded "$CURRENT" "$FAIL_REASON"
 else
     log "RESELECT: starting sorted selection from current $CURRENT"
 fi
@@ -757,7 +745,6 @@ sort "$CAND" > "$CAND.sorted"
 
 ATTEMPTS=0
 SPEED_TESTED=0
-SPEED_FAILOVER=${SPEED_FAILOVER:-0}
 # Keep only a tag and its measured speed. Reserve selection happens after the scan.
 BEST_GOOD=""
 BEST_GOOD_SPEED=0
@@ -798,12 +785,6 @@ do
     CLASS=$(classify_speed "$SPEED")
     log "CANDIDATE SPEED: $SERVER ($TYPE, ${SPEED}Mbit/s, $CLASS)"
 
-    if [ "$SPEED_FAILOVER" = "1" ]; then
-        # 8 Mbit/s minimum; do not replace a merely slow but functioning
-        # server with another measured slow server.
-        [ "$CLASS" = "SLOW" ] && continue
-    fi
-
     case "$CLASS" in
         GOOD)
             if awk -v a="$SPEED" -v b="$BEST_GOOD_SPEED" 'BEGIN {exit !(a > b)}'; then
@@ -816,7 +797,7 @@ do
             fi
             ;;
         SLOW)
-            if awk -v a="$SPEED" -v b="$BEST_SLOW_SPEED" 'BEGIN {exit !(a > b)}'; then
+            if [ -z "$BEST_SLOW" ] || awk -v a="$SPEED" -v b="$BEST_SLOW_SPEED" 'BEGIN {exit !(a > b)}'; then
                 BEST_SLOW="$SERVER"; BEST_SLOW_SPEED="$SPEED"
             fi
             ;;
@@ -833,7 +814,7 @@ if [ -n "$BEST_GOOD" ]; then
     CHOSEN="$BEST_GOOD"; CHOSEN_SPEED="$BEST_GOOD_SPEED"
 elif [ -n "$BEST_RESERVE" ]; then
     CHOSEN="$BEST_RESERVE"; CHOSEN_SPEED="$BEST_RESERVE_SPEED"
-elif [ "$SPEED_FAILOVER" != "1" ] && [ -n "$BEST_SLOW" ]; then
+elif [ -n "$BEST_SLOW" ]; then
     CHOSEN="$BEST_SLOW"; CHOSEN_SPEED="$BEST_SLOW_SPEED"
 fi
 

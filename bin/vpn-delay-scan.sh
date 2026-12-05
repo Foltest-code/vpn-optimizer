@@ -119,13 +119,13 @@ done
 TOTAL=$(wc -l < "$TMP")
 OK=$(awk '$2 > 0 {n++} END {print n+0}' "$TMP")
 
-if [ "$TOTAL" -eq 0 ] || [ "$OK" -eq 0 ]; then
+if [ "$TOTAL" -eq 0 ]; then
     rm -f "$TMP"
 
     # Старый cache оставляем. Следующая попытка через час.
     echo $((NOW - INTERVAL + RETRY_AFTER)) > "$LASTFILE"
 
-    log "DELAY-SCAN ERROR: no usable results"
+    log "DELAY-SCAN ERROR: no probe results"
     exit 1
 fi
 

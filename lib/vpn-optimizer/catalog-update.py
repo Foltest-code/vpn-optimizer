@@ -22,6 +22,7 @@ STATE = Path("/opt/var/lib/vpn-optimizer")
 PROVIDERS = Path("/opt/etc/mihomo/providers")
 LOCKS = (Path("/tmp/vpn-optimize.lock"), Path("/tmp/vpn-watchdog.lock"))
 CATALOG = STATE / "catalog.json"
+CLASSES = ("GOOD", "RESERVE", "SLOW")
 COMMON_FIELDS = {"name", "type", "server", "port", "udp"}
 TLS_WS_FIELDS = {"uuid", "tls", "servername", "network", "ws-opts"}
 REALITY_FIELDS = {"uuid", "tls", "servername", "network", "client-fingerprint",
@@ -46,7 +47,7 @@ def share_uri(node):
     extra = {
         "hysteria2": {"password", "sni", "servername"},
         "ss": {"cipher", "password"},
-        "vless": REALITY_FIELDS if reality else TLS_WS_FIELDS,
+        "vless": REALITY_FIELDS if reality else TLS_WS_FIELDS | {"client-fingerprint"},
         "vmess": TLS_WS_FIELDS | {"alterId", "cipher"},
     }.get(protocol)
     if extra is None or node.keys() - COMMON_FIELDS - extra or node.get("udp", True) is not True:
@@ -82,16 +83,27 @@ def share_uri(node):
         return reality_uri(node, address, label)
 
     ws = node["ws-opts"]
-    if node["tls"] is not True or node["network"] != "ws" or ws.keys() != {"path"}:
+    valid_ws_fields = {"path"}
+    host = server
+    if protocol == "vless" and "headers" in ws:
+        valid_ws_fields.add("headers")
+        headers = ws["headers"]
+        if headers.keys() != {"Host"}:
+            raise CatalogError("unsupported WebSocket headers")
+        host = text_field(headers, "Host")
+    if node["tls"] is not True or node["network"] != "ws" or ws.keys() != valid_ws_fields:
         raise CatalogError("only the original TLS WebSocket settings can be encoded")
     path = text_field(ws, "path")
     sni = text_field(node, "servername")
     user = str(UUID(text_field(node, "uuid")))
     if protocol == "vless":
-        query = urlencode({
+        params = {
             "encryption": "none", "security": "tls", "type": "ws",
-            "sni": sni, "host": server, "path": path,
-        }, quote_via=quote)
+            "sni": sni, "host": host, "path": path,
+        }
+        if "client-fingerprint" in node:
+            params["fp"] = text_field(node, "client-fingerprint")
+        query = urlencode(params, quote_via=quote)
         return f"vless://{user}@{address}?{query}#{label}"
     if type(node["alterId"]) is not int or node["alterId"] != 0:
         raise CatalogError("only VMess with alterId 0 can be encoded")
@@ -147,28 +159,30 @@ def build_catalog(config, seed, *, publish_latest=False):
         raise CatalogError("a completed full optimization is required")
     epoch = int(meta["epoch"])
     started = 1 if legacy else int(meta["started_epoch"])
+    previous = None
     if CATALOG.exists():
         previous = json.loads(CATALOG.read_bytes())
-        if (previous["epoch"] >= epoch or previous["date"] > meta["date"]
+        if (previous["epoch"] > epoch or previous["date"] > meta["date"]
                 or (not publish_latest and previous["date"] == meta["date"])):
             return
 
     results = {}
     for line in (STATE / "speed-cache.tsv").read_text().splitlines():
         identifier, delay, speed, category, checked_at, _selected = line.split("\t")
-        if category not in ("GOOD", "RESERVE"):
+        if category not in CLASSES:
             continue
         name = server_name(identifier)
         delay_ms, speed_mbit_s, measured = int(delay), float(speed), int(checked_at)
-        if (name in results or not math.isfinite(speed_mbit_s) or speed_mbit_s <= 0
-                or delay_ms <= 0 or not 0 < started <= measured <= epoch):
+        if (name in results or not math.isfinite(speed_mbit_s) or speed_mbit_s < 0
+                or (speed_mbit_s == 0 and category != "SLOW") or delay_ms < 0
+                or not 0 < started <= measured <= epoch):
             raise CatalogError("invalid or duplicate benchmark result")
         results[name] = {
             "category": category, "speed_mbit_s": speed_mbit_s, "delay_ms": delay_ms,
             "checked_at": measured,
         }
     counts = Counter(item["category"] for item in results.values())
-    if not results or any(counts[k] != int(meta[k.lower()]) for k in ("GOOD", "RESERVE")):
+    if not results or any(counts[k] != int(meta.get(k.lower(), "0")) for k in CLASSES):
         raise CatalogError("benchmark cache no longer matches the completed run")
 
     source = PROVIDERS / (config["PROVIDER"] + ".yaml")
@@ -201,6 +215,8 @@ def build_catalog(config, seed, *, publish_latest=False):
         "date": meta["date"], "epoch": epoch, "run_kind": meta["run_kind"],
         "nodes": entries,
     }
+    if catalog == previous:
+        return
     atomic_write(CATALOG, json.dumps(catalog, ensure_ascii=False, allow_nan=False).encode() + b"\n")
     print(f"CATALOG: published data for {len(entries)} nodes")
 

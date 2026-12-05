@@ -209,6 +209,15 @@ print(epoch if sys.argv[1]=='+%s' else time.strftime(sys.argv[1][1:],time.localt
         bot.update(SPEED_CACHE=str(self.cache), SPEED_META=str(self.cache.parent/'speed-cache.meta'))
         self.assertIn('использована сохранённая подписка', bot['speedcache_report_html']('test'))
 
+    def test_night_selects_working_slow_candidate_when_latency_and_speed_are_missing(self):
+        self.clock(1767312000)
+        self.set_state(members=['a', 'b'], delays={'a': 0, 'b': 0}, speeds={'b': 0},
+                       https_fail=['a'], slow_transfers=['b'])
+        result = self.run_optimizer()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.state()['current'], 'b')
+        self.assertEqual(self.cache.read_text().split()[:4], ['nb', '0', '0.0', 'SLOW'])
+
     def test_nightly_metadata_preserves_start_after_later_failed_candidate(self):
         started = 1767312000
         self.clock(started)

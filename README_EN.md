@@ -2,7 +2,7 @@
 
 **English** · [Русский](README_RU.md)
 
-VPN Optimizer uses an existing Mihomo subscription on a router running XKeen and Entware. The nightly optimizer tries the working VPN first, then a direct download, and falls back to the last saved subscription. It measures latency and throughput, selects a server, and refreshes the optional client catalog from fresh results. The watchdog checks connectivity and sustained speed, and tests alternatives through the separate `TEST` selector while client traffic continues to use `XEOVO`.
+VPN Optimizer uses an existing Mihomo subscription on a router running XKeen and Entware. The nightly optimizer tries the working VPN first, then a direct download, and falls back to the last saved subscription. It measures latency and throughput, selects a server, and refreshes the optional client catalog from fresh results. The watchdog switches on failed connectivity checks. Speed measurements and the GOOD, RESERVE, and SLOW classes inform ranking and notifications. A working SLOW server can be the active server, a fallback, or a catalog entry. The optimizer tests candidates through `TEST` while client traffic continues to use `XEOVO`.
 
 For VLESS + REALITY profiles in the `xeovo` provider, Optimizer enables X25519MLKEM768 in Mihomo when the subscription omits the option.
 

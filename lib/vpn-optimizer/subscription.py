@@ -95,19 +95,21 @@ def validated_payload(proxies, path, source_url):
 def download(url, proxy, *, xeovo):
     validate_url(url)
     route = ["--proxy", proxy, "--noproxy", ""] if proxy else ["--noproxy", "*"]
+    apps_script = urlsplit(url).hostname == "script.google.com"
+    redirects = ["--location", "--max-redirs", "3", "--proto-redir", "=https"] if apps_script else []
     with tempfile.TemporaryDirectory(prefix="vpn-subscription.") as directory:
         root = Path(directory)
         response = root / "provider.yaml"
         status = run(
             ["/opt/bin/curl", "-q", "-K", "-", "--proto", "=https", "--connect-timeout", "8",
              "--max-time", "30", "--fail", "--silent", "--max-filesize", str(MAX_SIZE),
-             "--output", str(response), "--write-out", "%{http_code}", *route],
+             "--output", str(response), "--write-out", "%{http_code}", *route, *redirects],
             ("url = " + json.dumps(url) + "\n").encode(), timeout=35,
         )
         if status != b"200" or response.stat().st_size > MAX_SIZE:
             raise ValueError("Invalid subscription response")
         proxies, names = read_nodes(response.read_bytes())
-        if xeovo:
+        if xeovo and not apps_script:
             enable_xeovo_reality(proxies)
         return validated_payload(proxies, response, url), names
 
@@ -132,10 +134,12 @@ def refresh(config, api, new_url=None):
             raise SubscriptionError("new subscription URL is invalid") from None
 
     expression, old_url, cache = provider_config(config)
-    xeovo = config["PROVIDER"].lower() == "xeovo"
+    active_url = old_url if new_url is None else new_url
+    apps_script = urlsplit(active_url or "").hostname == "script.google.com"
+    xeovo = config["PROVIDER"].lower() == "xeovo" and not apps_script
     for route, proxy in (("vpn", config["PROXY_URL"]), ("direct", None)):
         try:
-            payload, names = download(old_url if new_url is None else new_url, proxy, xeovo=xeovo)
+            payload, names = download(active_url, proxy, xeovo=xeovo)
         except (OSError, ValueError, subprocess.SubprocessError):
             continue
         break
