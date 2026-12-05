@@ -1,4 +1,12 @@
-# Install VPN Optimizer 3.0.3
+# Install VPN Optimizer 3.1
+
+## Home multi-provider migration in 3.1
+
+Start from the working single-provider Home setup on Mihomo 1.19.34. On Home, place the project and a root-owned mode-0600 JSON manifest in a private directory. [The Russian guide](INSTALL_RU.md#home-много-провайдеров-в-31) lists the source IDs and formats. Provide each source with its own Google Apps Script Relay `url`.
+
+From the project root on Home, run `/opt/bin/python3 tools/migrate-home.py /path/to/sources.json`. The migration checks the current VPN, saves rollback files, validates Mihomo configuration, and checks the original active profile again after applying the changes. Run `/opt/bin/vpn-optimize.sh --force` for acceptance and `/opt/bin/python3 /opt/lib/vpn-optimizer/preflight.py` to check the installation. To restore the previous configuration, run `/opt/bin/python3 tools/migrate-home.py --rollback /opt/var/lib/vpn-optimizer/rollback-3.1-…` with the directory recorded during migration.
+
+The following sections cover the single-provider 3.0.x setup.
 
 The router needs a working XKeen and Mihomo setup, an existing Mihomo proxy provider, root access, Entware under `/opt`, Python 3, curl, cron, and yq v4 at `/opt/sbin/yq`. The tested Mihomo version is 1.19.34.
 

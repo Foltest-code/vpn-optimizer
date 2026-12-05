@@ -12,7 +12,7 @@ import re
 import secrets
 import subprocess
 import sys
-from urllib.parse import quote, urlencode
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from uuid import UUID
 
 from common import load_config
@@ -49,6 +49,7 @@ def share_uri(node):
         "ss": {"cipher", "password"},
         "vless": REALITY_FIELDS if reality else TLS_WS_FIELDS | {"client-fingerprint"},
         "vmess": TLS_WS_FIELDS | {"alterId", "cipher"},
+        "trojan": {"password", "sni", "tls", "network", "ws-opts"},
     }.get(protocol)
     if extra is None or node.keys() - COMMON_FIELDS - extra or node.get("udp", True) is not True:
         raise CatalogError("node has parameters outside the supported URI format")
@@ -78,6 +79,8 @@ def share_uri(node):
             raise CatalogError("conflicting Hysteria2 TLS names")
         secret = quote(text_field(node, "password"), safe="")
         return f"hysteria2://{secret}@{address}/?{urlencode({'sni': sni}, quote_via=quote)}#{label}"
+    if protocol == "trojan":
+        return trojan_uri(node, address, label)
 
     if reality:
         return reality_uri(node, address, label)
@@ -113,6 +116,52 @@ def share_uri(node):
         "type": "none", "host": server, "path": path, "tls": "tls", "sni": sni,
     }, ensure_ascii=False, separators=(",", ":"))
     return "vmess://" + base64.b64encode(payload.encode()).decode()
+
+
+def trojan_uri(node, address, label):
+    network = node.get("network", "tcp")
+    if node.get("tls", True) is not True or network not in ("tcp", "ws"):
+        raise CatalogError("unsupported Trojan transport")
+    params = {"security": "tls", "type": network, "sni": text_field(node, "sni")}
+    if network == "ws":
+        ws = node["ws-opts"]
+        headers = ws.get("headers", {})
+        if ws.keys() - {"path", "headers"} or headers.keys() - {"Host"}:
+            raise CatalogError("unsupported Trojan WebSocket settings")
+        params["path"] = text_field(ws, "path")
+        if headers:
+            params["host"] = text_field(headers, "Host")
+    elif "ws-opts" in node:
+        raise CatalogError("unexpected Trojan WebSocket settings")
+    secret = quote(text_field(node, "password"), safe="")
+    return f"trojan://{secret}@{address}?{urlencode(params, quote_via=quote)}#{label}"
+
+
+def write_multi(payload):
+    previous = json.loads(CATALOG.read_bytes()) if CATALOG.exists() else None
+    if previous and (previous["date"] > payload["date"]
+                     or (previous["date"] == payload["date"] and previous.get("version") == "3.1")):
+        return
+    published = []
+    for item in payload["nodes"]:
+        try:
+            uri = item["export_uri"]
+            if uri:
+                parsed = urlsplit(uri)
+                if parsed.scheme != "vless" or not parsed.hostname or not parsed.username or any(
+                    key.lower().startswith("ech") for key in parse_qs(parsed.query, keep_blank_values=True)
+                ):
+                    continue
+            else:
+                uri = share_uri(item["node"])
+        except (CatalogError, KeyError, ValueError, TypeError, AttributeError):
+            continue
+        published.append({"uri": uri, "category": item["class"], "provider": item["provider"],
+                          "sources": item["sources"]})
+    if not published:
+        raise CatalogError("no selected profile could be exported")
+    atomic_write(CATALOG, json.dumps({**payload, "version": "3.1", "nodes": published},
+                                     ensure_ascii=False).encode() + b"\n")
 
 
 def reality_uri(node, address, label):
@@ -260,7 +309,7 @@ def serve(token):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("update", "seed", "publish-latest", "export", "serve"))
+    parser.add_argument("command", choices=("update", "seed", "publish-latest", "export", "serve", "write-multi"))
     command = parser.parse_args().command
     try:
         if command == "export":
@@ -279,6 +328,9 @@ def main():
             return 0
         if enabled != "1":
             raise CatalogError("CATALOG_ENABLED must be 0 or 1")
+        if command == "write-multi":
+            write_multi(json.load(sys.stdin))
+            return 0
         with ExitStack() as stack:
             if command in ("seed", "publish-latest"):
                 for lock in LOCKS:

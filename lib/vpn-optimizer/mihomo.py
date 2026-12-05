@@ -150,12 +150,12 @@ class Mihomo:
         except (URLError, OSError, ValueError):
             raise RuntimeError(f"Mihomo {method} failed") from None
 
-    def group_path(self, test=False):
+    def group_path(self, test=False, selector=None):
         key = "TEST_SELECTOR" if test else "SELECTOR"
-        return "/proxies/" + quote(self.config[key], safe="")
+        return "/proxies/" + quote(selector or self.config[key], safe="")
 
-    def selector(self, test=False):
-        group = self.request(self.group_path(test))
+    def selector(self, test=False, selector=None):
+        group = self.request(self.group_path(test, selector))
         if (not isinstance(group, dict) or group.get("type") != "Selector"
                 or not isinstance(group.get("now"), str) or not group["now"]
                 or not isinstance(group.get("all"), list)
@@ -163,11 +163,12 @@ class Mihomo:
             raise RuntimeError("Invalid Mihomo selector response")
         return group
 
-    def current(self, test=False):
-        return server_id(self.selector(test)["now"])
+    def current(self, test=False, selector=None):
+        return server_id(self.selector(test, selector)["now"])
 
-    def provider(self):
-        response = self.request(self.provider_path)
+    def provider(self, tag=None):
+        path = self.provider_path if tag is None else "/providers/proxies/" + quote(tag, safe="")
+        response = self.request(path)
         if not isinstance(response, dict) or not isinstance(response.get("proxies"), list):
             raise RuntimeError("Invalid Mihomo provider response")
         nodes = {}
@@ -196,16 +197,17 @@ class Mihomo:
         delay = result.get("delay") if isinstance(result, dict) else None
         return delay if type(delay) is int and delay > 0 else 0
 
-    def select(self, identifier, test=False):
+    def select(self, identifier, test=False, selector=None):
         try:
-            self.request(self.group_path(test), method="PUT",
+            self.request(self.group_path(test, selector), method="PUT",
                          data={"name": server_name(identifier)}, timeout=30)
         except RuntimeError:
-            if self.current(test) != identifier:
+            if self.current(test, selector) != identifier:
                 raise
 
-    def reload_provider(self):
-        self.request(self.provider_path, method="PUT", timeout=30)
+    def reload_provider(self, tag=None):
+        path = self.provider_path if tag is None else "/providers/proxies/" + quote(tag, safe="")
+        self.request(path, method="PUT", timeout=30)
 
     def check_rule_provider(self):
         result = self.request("/providers/rules")

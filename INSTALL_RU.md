@@ -1,4 +1,20 @@
-# Установка VPN Optimizer 3.0.3
+# Установка VPN Optimizer 3.1
+
+## Home, много провайдеров в 3.1
+
+Миграция рассчитана на действующую однопровайдерную конфигурацию Home с Mihomo 1.19.34. Передайте маршрутизатору файлы проекта и закрытый JSON-манифест в каталоге с доступом только для root. Манифест содержит массив со следующими полями:
+
+| `id` | `provider` | `prefix` | `format` | `xeovo_reality` |
+| --- | --- | --- | --- | --- |
+| `premier-m` | `PremierVPN` | `PREMIER-M` | `yaml` | `false` |
+| `premier-v` | `PremierVPN` | `PREMIER-V` | `vless-uri` | `false` |
+| `xeovo` | `Xeovo` | `XEOVO` | `yaml` | `true` |
+
+Добавьте каждому объекту свой `url` Google Apps Script Relay и задайте владельца root и права `0600`. Из корня проекта на Home выполните `/opt/bin/python3 tools/migrate-home.py /защищённый/путь/sources.json`. Скрипт проверяет текущий VPN, сохраняет файлы и выбор сервера для отката, тестирует конфигурацию ядра и проверяет исходный профиль после применения. Рабочие правила XKeen и cron остаются в прежнем виде. Манифест установленной системы хранится в `/opt/etc/vpn-optimizer-sources.json`.
+
+Для приёмки запустите `/opt/bin/vpn-optimize.sh --force` и `/opt/bin/python3 /opt/lib/vpn-optimizer/preflight.py`. Результаты цикла находятся в `/opt/var/lib/vpn-optimizer/provider-stats.csv`, а диагностический Deep Check доступен через `/opt/bin/vpn-watchdog.sh --deep-check`. Для отката запустите `/opt/bin/python3 tools/migrate-home.py --rollback /opt/var/lib/vpn-optimizer/rollback-3.1-…`, подставив каталог, выведенный во время миграции.
+
+Дальнейшие разделы описывают однопровайдерный режим 3.0.x.
 
 Нужны работающие XKeen и Mihomo с proxy-provider, Entware под `/opt`, доступ root, `python3`, `curl`, Entware cron и `yq` v4 в `/opt/sbin/yq`. Проверенная версия Mihomo — 1.19.34. Команды выполняются по SSH на целевом маршрутизаторе. Сверьте `hostname` перед изменениями.
 

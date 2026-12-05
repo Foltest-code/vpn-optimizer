@@ -83,14 +83,30 @@ def main(argv=None):
     check("команда date с выбранным часовым поясом", clock)
 
     api = Mihomo(config)
-    check("обе группы Mihomo используют заданную подписку", lambda: check_selectors(api))
+    multi = config.get("MULTI_PROVIDER") == "1"
+    if multi:
+        from multi import test_slots, trace
+        from providers import provider_tag, sources
+
+        def multi_selectors():
+            tags = [provider_tag(spec) for spec in sources()]
+            expected = set(api.provider()).union(*(set(api.provider(tag)) for tag in tags))
+            for name in [config["SELECTOR"], *(slot[0] for slot in test_slots(config))]:
+                group = api.selector(selector=name)
+                if set(group["all"]) != expected or group["now"] not in expected:
+                    raise ValueError("Unexpected group membership")
+
+        check("локальные источники Relay и состав рабочих и тестовых групп", multi_selectors)
+    else:
+        check("обе группы Mihomo используют заданную подписку", lambda: check_selectors(api))
 
     def subscription():
         _, url, cache = provider_config(config)
         validate_url(url)
         if not cache.is_file():
             raise ValueError("Local provider cache is missing")
-    check("локальный провайдер и HTTPS-ссылка Clash", subscription)
+    if not multi:
+        check("локальный провайдер и HTTPS-ссылка Clash", subscription)
 
     def rules():
         api.check_rule_provider()
@@ -103,7 +119,14 @@ def main(argv=None):
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
         if result.returncode or b"gateway.discord.gg" not in result.stdout:
             raise ValueError("Proxy HTTPS check failed")
-    check("HTTPS через рабочий прокси (короткий запрос Discord)", lambda: proxy("PROXY_URL"))
+    if multi:
+        def active_trace():
+            identifier = api.current()
+            if not trace(config["PROXY_URL"])[0] or api.current() != identifier:
+                raise ValueError("ChatGPT Trace through the active profile failed")
+        check("ChatGPT Trace через активный профиль", active_trace)
+    else:
+        check("HTTPS через рабочий прокси (короткий запрос Discord)", lambda: proxy("PROXY_URL"))
     if "TG_BOT_TOKEN" not in config:
         print("WARNING: Telegram не настроен")
     print("INFO: тестовый прокси проверяется через TEST во время проверки кандидатов")

@@ -3,6 +3,9 @@
 
 umask 077
 CONFIG="/opt/etc/vpn-optimizer.conf"
+if grep -qx 'MULTI_PROVIDER=1' "$CONFIG"; then
+    exec /opt/bin/python3 /opt/lib/vpn-optimizer/multi.py watchdog "$@"
+fi
 CONFIG_VALUES=$(/opt/bin/python3 /opt/lib/vpn-optimizer/common.py --shell "$CONFIG") || exit 1
 # Read validated data literally: no source/eval or shell expansion of values.
 while IFS='=' read -r CONFIG_KEY CONFIG_VALUE

@@ -19,6 +19,8 @@ cp "$source_dir/lib/vpn-optimizer/common.py" "$source_dir/lib/vpn-optimizer/miho
 chmod 644 /opt/lib/vpn-optimizer/common.py /opt/lib/vpn-optimizer/mihomo.py
 cp "$source_dir/lib/vpn-optimizer/catalog-update.py" "$source_dir/lib/vpn-optimizer/subscription.py" /opt/lib/vpn-optimizer/
 chmod 644 /opt/lib/vpn-optimizer/catalog-update.py /opt/lib/vpn-optimizer/subscription.py
+cp "$source_dir/lib/vpn-optimizer/multi.py" "$source_dir/lib/vpn-optimizer/providers.py" /opt/lib/vpn-optimizer/
+chmod 644 /opt/lib/vpn-optimizer/multi.py /opt/lib/vpn-optimizer/providers.py
 cp "$source_dir/etc/telegram-vpn-bot/bot.py" /opt/etc/telegram-vpn-bot/bot.py
 if grep -q '^TG_BOT_TOKEN=[0-9]' "$cfg" && grep -q '^TG_ALLOWED_IDS=[0-9]' "$cfg"; then
     chmod 755 /opt/etc/telegram-vpn-bot/bot.py

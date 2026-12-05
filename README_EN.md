@@ -1,13 +1,13 @@
-# VPN Optimizer 3.0.3
+# VPN Optimizer 3.1
 
 **English** · [Русский](README_RU.md)
 
-VPN Optimizer uses an existing Mihomo subscription on a router running XKeen and Entware. The nightly optimizer tries the working VPN first, then a direct download, and falls back to the last saved subscription. It measures latency and throughput, selects a server, and refreshes the optional client catalog from fresh results. The watchdog switches on failed connectivity checks. Speed measurements and the GOOD, RESERVE, and SLOW classes inform ranking and notifications. A working SLOW server can be the active server, a fallback, or a catalog entry. The optimizer tests candidates through `TEST` while client traffic continues to use `XEOVO`.
+VPN Optimizer selects and monitors proxy profiles on routers running XKeen, Mihomo, and Entware. Home uses a single Mihomo core with independent file providers for PremierVPN Mihomo, PremierVPN VLESS/Xray, and Xeovo. The optimizer fetches each feed directly through Google Subscription Relay, with an independent last-known-good cache.
 
-For VLESS + REALITY profiles in the `xeovo` provider, Optimizer enables X25519MLKEM768 in Mihomo when the subscription omits the option.
+The nightly run deduplicates profiles by connection parameters, checks every compatible candidate against ChatGPT Trace, and measures speed for up to 12 candidates. It selects an active server and up to three reserves, taking provider diversity into account. The watchdog checks connectivity, refreshes feeds hourly, tests new or changed profiles, and replenishes reserves while keeping a healthy active server in place. Candidate tests use loopback TEST selectors. The existing split-routing rules continue to use the work selector.
 
-The client catalog can export tested VLESS + REALITY profiles over TCP as standard VLESS links for Xray-based clients.
+The Home catalog at its existing HTTPS address publishes exportable working profiles as Base64-encoded share links after a successful full run. It preserves the original XHTTP links. Provider statistics are appended to `/opt/var/lib/vpn-optimizer/provider-stats.csv`.
 
-An optional Telegram bot provides reports, speed and switching commands, local server exclusions, and management of a dedicated domain rule provider. `/getsubscription` displays the source subscription URL. `/setsubscription <URL>` validates and replaces the Clash subscription, then runs a complete optimization.
+Telegram retains its speed, switching, exclusion, and domain commands. Use `/getsubscription [source]` to list sources or view a source URL in an authorized private chat. `/setsubscription <source> <URL>` replaces the Google Relay URL for the named source.
 
-[Installation](INSTALL_EN.md) · [MIT license](LICENSE)
+[Home migration and rollback](INSTALL_EN.md#home-multi-provider-migration-in-31) · [MIT license](LICENSE)

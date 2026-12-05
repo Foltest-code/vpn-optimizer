@@ -30,6 +30,7 @@ except ValueError as error:
     sys.exit(1)
 RULESET_PATH = Path(CONFIG["RULESET_PATH"])
 MIHOMO = Mihomo(CONFIG)
+MULTI = CONFIG.get("MULTI_PROVIDER") == "1"
 TG_PROXY = CONFIG["PROXY_URL"]
 WATCHDOG_SCRIPT = "/opt/bin/vpn-watchdog.sh"
 OPTIMIZER_SCRIPT = "/opt/bin/vpn-optimize.sh"
@@ -84,7 +85,15 @@ def telegram(method, data=None, timeout=65):
             result = json.loads(response.read().decode("utf-8"))
     except Exception as error:
         # HTTPError может содержать полный URL с секретным bot token.
-        raise RuntimeError(f"Telegram transport error ({type(error).__name__})") from None
+        if not MULTI or method != "sendMessage":
+            raise RuntimeError(f"Telegram transport error ({type(error).__name__})") from None
+        # Error alerts must also be able to leave Home while the active VPN is unavailable.
+        try:
+            direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with direct.open(request, timeout=timeout) as response:
+                result = json.loads(response.read().decode("utf-8"))
+        except Exception as direct_error:
+            raise RuntimeError(f"Telegram transport error ({type(direct_error).__name__})") from None
 
     if not result.get("ok"):
         code = result.get("error_code")
@@ -128,8 +137,16 @@ def notify_allowed_users(text):
 
 
 def get_members():
-    return {server_id(name): {"tag": server_id(name), "label": name, "protocol": protocol}
-            for name, protocol in MIHOMO.provider().items()}
+    members = {server_id(name): {"tag": server_id(name), "label": name, "protocol": protocol}
+               for name, protocol in MIHOMO.provider().items()}
+    if MULTI:
+        from multi import MEMBERS
+        from providers import load_json
+
+        for name, member in load_json(MEMBERS, {}).items():
+            tag = server_id(name)
+            members[tag] = {**member, "tag": tag}
+    return members
 
 
 def get_active_member():
@@ -166,6 +183,8 @@ def format_member(member, fallback_tag=""):
 
     name = label or display_id(tag) or "неизвестный сервер"
 
+    if member.get("provider"):
+        name = f'{name} [{member["provider"]}]'
     if protocol:
         return f"{name} / {protocol}"
 
@@ -267,7 +286,20 @@ def run_speed_recheck():
     return result.returncode, output
 
 
-def get_subscription(chat_id):
+def get_subscription(chat_id, source=""):
+    if MULTI:
+        from providers import sources
+
+        entries = sources()
+        for spec in entries:
+            if spec["id"] == source:
+                send_message(chat_id, f"<pre>{html.escape(spec['url'])}</pre>",
+                             parse_mode="HTML", disable_preview=True)
+                return
+        send_message(chat_id, "Источники: " + ", ".join(spec["id"] for spec in entries)
+                     + ". Для ссылки: /getsubscription <источник>")
+        return
+
     from subscription import ApplyError, provider_config, validate_url
 
     try:
@@ -280,7 +312,17 @@ def get_subscription(chat_id):
     send_message(chat_id, f"<pre>{html.escape(url)}</pre>", parse_mode="HTML", disable_preview=True)
 
 
-def set_subscription(chat_id, url):
+def set_subscription(chat_id, url, source=None):
+    if MULTI:
+        result = subprocess.run([OPTIMIZER_SCRIPT, "--set-subscription", source], input=(url + "\n").encode(),
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        reply = {
+            0: "Источник обновлён. Работающий сервер сохранён.",
+            2: "VPN Optimizer занят. Повтори команду после завершения проверки.",
+            3: "Источник или подписка Google Relay не прошли проверку.",
+        }
+        send_message(chat_id, reply.get(result.returncode, "Ошибка обновления источника. Проверь журнал."))
+        return
     try:
         result = subprocess.run(
             [OPTIMIZER_SCRIPT, "--set-subscription"], input=(url + "\n").encode(),
@@ -347,7 +389,8 @@ def handle_switch_cached(chat_id):
         f"Было: {old_name}\n"
         f"Стало: {new_name}\n"
         f"Сохранённая скорость: {speed} Mbit/s ({speed_class})\n"
-        "HTTPS-проверка пройдена. Предыдущий сервер удалён из speed-cache.",
+        + ("ChatGPT Trace пройден." if MULTI else
+           "HTTPS-проверка пройдена. Предыдущий сервер удалён из speed-cache."),
     )
 
 
@@ -492,6 +535,7 @@ def speedcache_report_html(title="VPN Optimizer — speed-cache"):
         "GOOD": 1,
         "RESERVE": 2,
         "SLOW": 3,
+        "UNMEASURED": 4,
     }
 
     rows.sort(
@@ -510,7 +554,10 @@ def speedcache_report_html(title="VPN Optimizer — speed-cache"):
     lines = []
     lines.append("#  Server                 ms  Mbit/s  Class")
 
-    for index, row in enumerate(rows, start=1):
+    display_rows = rows
+    if MULTI and len(rows) > 25:
+        display_rows = rows[:24] + [next((row for row in rows[24:] if row["selected"]), rows[24])]
+    for index, row in enumerate(display_rows, start=1):
         member = members.get(row["tag"], {"tag": row["tag"]})
         name = short_member_name(member, row["tag"])
 
@@ -548,6 +595,8 @@ def speedcache_report_html(title="VPN Optimizer — speed-cache"):
         "skipped": "без обновления (recheck)" if run_kind == "recheck" else "неизвестно",
     }.get(refresh, "неизвестно")
 
+    if MULTI and meta.get("version") == "3.1":
+        refresh_text = refresh
     routing_text = "без изменений" if meta.get("routing") == "unchanged" else "—"
 
     summary = [
@@ -567,6 +616,11 @@ def speedcache_report_html(title="VPN Optimizer — speed-cache"):
         "* выбранный сервер",
     ]
 
+    if MULTI and meta.get("version") == "3.1":
+        summary.extend(["", f"Рабочих: {meta.get('working', '?')} · резервов: {meta.get('reserves', '?')}"
+                            f" · без замера скорости: {meta.get('unmeasured', '?')}"])
+        if len(display_rows) < len(rows):
+            summary.append(f"Показано {len(display_rows)} из {len(rows)} серверов.")
     if selected_row:
         member = members.get(
             selected_row["tag"],
@@ -661,6 +715,21 @@ VPN Optimizer:
 Автоматическая работа VPN Optimizer:
 Ночью около {CONFIG["NIGHT_HOUR"]}:00 ({CONFIG["NIGHT_TZ"]}) — обновление подписки, измерение задержек и скорости, выбор сервера.
 Watchdog примерно раз в минуту проверяет Discord через VPN, раз в час измеряет скорость (5 МиБ). Два результата ниже 5 Мбит/с запускают поиск замены."""
+if MULTI:
+    HELP_TEXT = (HELP_TEXT[:HELP_TEXT.index("/recheck")]
+                 + """/recheck — перепроверить скорость до 12 подтверждённых кандидатов через TEST
+/switch — выбрать подтверждённую альтернативу и проверить её через ChatGPT Trace
+/speedcache — показать последнее сохранённое измерение
+/getsubscription [источник] — посмотреть источники и ссылку Google Relay
+/setsubscription <источник> <URL> — заменить подписку одного источника
+/exclude — исключить текущий сервер и выбрать новый
+/excluded — показать исключённые серверы
+/restore N — вернуть сервер №N из списка исключённых
+/restoreall — вернуть все исключённые серверы
+
+Watchdog проверяет ChatGPT Trace. Раз в час обновляет подписки и проверяет новые и изменившиеся профили.
+Ночной цикл начинается около """
+                 + f'{CONFIG["NIGHT_HOUR"]}:00 ({CONFIG["NIGHT_TZ"]}).')
 
 
 def handle_speed_current(chat_id):
@@ -689,11 +758,10 @@ def handle_speed_current(chat_id):
 
 
 def handle_speed_recheck(chat_id):
-    send_message(
-        chat_id,
-        "Запускаю recheck скорости. На время измерений VPN-маршрутизация "
-        "для домашних клиентов будет временно отключена. Это может занять несколько минут."
-    )
+    message = ("Запускаю recheck скорости через TEST. Это может занять несколько минут." if MULTI else
+               "Запускаю recheck скорости. На время измерений VPN-маршрутизация "
+               "для домашних клиентов будет временно отключена. Это может занять несколько минут.")
+    send_message(chat_id, message)
 
     return_code, output = run_speed_recheck()
 
@@ -823,7 +891,7 @@ def handle_exclude_current():
             "VPN Optimizer: сервер исключён вручную\n"
             f"Исключён: {old_description}\n"
             f"Выбран: {new_description}\n"
-            "Quick/deep-check: OK"
+            + ("ChatGPT Trace: OK" if MULTI else "Quick/deep-check: OK")
         )
     else:
         detail = output.splitlines()[-1] if output else "неизвестная ошибка"
@@ -948,12 +1016,20 @@ def process_message(message):
         send_message(chat_id, HELP_TEXT)
         return
 
-    if text == "/getsubscription":
-        get_subscription(chat_id)
+    command, _, argument = text.partition(" ")
+    if command == "/getsubscription" and (MULTI or not argument):
+        get_subscription(chat_id, argument.strip())
         return
 
-    command, _, argument = text.partition(" ")
     if command == "/setsubscription":
+        if MULTI:
+            parts = argument.split()
+            if len(parts) != 2:
+                send_message(chat_id, "Используй /setsubscription <источник> <URL Google Relay>.")
+            else:
+                source, url = parts
+                Thread(target=set_subscription, args=(chat_id, url, source), daemon=True).start()
+            return
         if not argument.strip():
             send_message(chat_id, "Используй /setsubscription <URL> со ссылкой HTTPS на Clash-подписку.")
             return

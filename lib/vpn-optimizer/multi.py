@@ -1,0 +1,788 @@
+"""VPN Optimizer 3.1 scheduling, benchmarking and recovery."""
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack, contextmanager
+import csv
+from datetime import datetime
+import ipaddress
+import json
+import math
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import time
+from urllib.parse import urlsplit
+
+from common import load_config
+from mihomo import Mihomo, atomic_write, excluded_names, server_id, server_name
+from providers import (STATE, SOURCE_DIR, IO_ERRORS, cache_path, download, inventory, load_json,
+                       local_name, parse_feed, provider_tag, relay_url, render, runtime_path,
+                       save_json, sources, unique)
+
+TRACE = "https://chatgpt.com/cdn-cgi/trace"
+SPEED = "https://speed.cloudflare.com/__down?bytes=5242880"
+DEEP = "https://speed.cloudflare.com/__down?bytes=65536"
+HISTORY = STATE / "multi-state.json"
+MEMBERS = STATE / "multi-members.json"
+STATS = STATE / "provider-stats.csv"
+LOG = Path("/opt/var/log/vpn-watchdog.log")
+BOT = Path("/opt/etc/telegram-vpn-bot/bot.py")
+LOCKS = Path("/tmp/vpn-optimize.lock"), Path("/tmp/vpn-watchdog.lock")
+HOUR = 3600
+RESERVES = 3
+SPEED_LIMIT = 12
+DAY_SEARCH_LIMIT = 32
+WORKERS = 4
+CLASSES = ("GOOD", "RESERVE", "SLOW", "UNMEASURED")
+STATS_HEADER = ("timestamp", "provider", "source", "refresh_result", "subscription",
+                "received", "duplicates", "incompatible", "unique_compatible", "checked",
+                "working", "failed", "unchecked", *CLASSES)
+
+
+class Busy(Exception):
+    pass
+
+
+@contextmanager
+def lock(path, wait=0):
+    until = time.monotonic() + wait
+    while True:
+        try:
+            path.mkdir()
+            break
+        except FileExistsError:
+            if time.monotonic() >= until:
+                raise Busy() from None
+            time.sleep(1)
+    try:
+        yield
+    finally:
+        path.rmdir()
+
+
+def log(message):
+    with LOG.open("a") as stream:
+        print(f"{datetime.now().astimezone().isoformat(timespec='seconds')} MULTI: {message}", file=stream)
+
+
+def notify(*arguments, retained=False):
+    if not os.access(BOT, os.X_OK):
+        return
+    try:
+        result = subprocess.run([str(BOT), *arguments],
+                                env={**os.environ, "VPN_OPTIMIZER_CATALOG_RETAINED": str(int(retained))},
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=95)
+        if result.returncode:
+            log("Telegram notification failed")
+    except (OSError, subprocess.TimeoutExpired):
+        log("Telegram notification failed")
+
+
+def test_slots(config):
+    url = urlsplit(config["TEST_PROXY_URL"])
+    host = "[::1]" if url.hostname == "::1" else url.hostname
+    if url.port + 100 + WORKERS - 1 > 65535:
+        raise ValueError("TEST proxy port leaves no space for worker listeners")
+    return [(config["TEST_SELECTOR"], config["TEST_PROXY_URL"])] + [
+        (f'{config["TEST_SELECTOR"]}-OPT-{index}', f"http://{host}:{url.port + 100 + index}")
+        for index in range(1, WORKERS)
+    ]
+
+
+def parse_trace(body):
+    if len(body) > 4096:
+        return False
+    try:
+        fields = {}
+        for line in body.decode("ascii").splitlines():
+            key, value = line.split("=", 1)
+            if not re.fullmatch(r"[a-z][a-z0-9_-]*", key) or key in fields or not value:
+                return False
+            fields[key] = value
+        address = fields["ip"]
+        if "%" in address:
+            return False
+        ipaddress.ip_address(address)
+        return fields.get("h") == "chatgpt.com" and re.fullmatch(r"[A-Z]{2}", fields["loc"]) is not None
+    except (ValueError, KeyError):
+        return False
+
+
+def curl(proxy, url, output, fmt, limit, *, max_size=None):
+    cmd = ["/opt/bin/curl", "-q", "--proxy", proxy, "--noproxy", "", "--proto", "=https",
+           "--connect-timeout", "4", "--max-time", str(limit), "--silent",
+           "--output", output, "--write-out", fmt]
+    if max_size:
+        cmd.extend(["--max-filesize", str(max_size)])
+    return subprocess.run([*cmd, url], capture_output=True, timeout=limit + 3)
+
+
+def trace(proxy):
+    result = curl(proxy, TRACE, "-", "\n%{http_code} %{time_starttransfer}", 7, max_size=4096)
+    body, _, metadata = result.stdout.rpartition(b"\n")
+    if result.returncode or not metadata.startswith(b"200 ") or not parse_trace(body):
+        return False, 0
+    return True, max(1, round(float(metadata.split()[1]) * 1000))
+
+
+def download_speed(proxy):
+    result = curl(proxy, SPEED, os.devnull, "%{http_code} %{size_download} %{speed_download}", 10)
+    try:
+        code, size, speed = result.stdout.split()
+        if result.returncode in (0, 28) and code == b"200" and float(size) > 0:
+            value = float(speed) * 8 / 1_000_000
+            if math.isfinite(value) and value > 0:
+                return value
+    except ValueError:
+        pass
+    return None
+
+
+def category(speed):
+    if speed is None:
+        return "UNMEASURED"
+    if speed >= 20:
+        return "GOOD"
+    return "RESERVE" if speed >= 8 else "SLOW"
+
+
+def excluded_identities(names):
+    return {name.rpartition(" ")[2] for name in names
+            if re.fullmatch(r"[a-f0-9]{64}", name.rpartition(" ")[2])}
+
+
+def quality(outcome):
+    return (-(outcome.get("speed") or 0), outcome.get("delay") or float("inf"))
+
+
+def reserve_pool(ranked, active, provenance):
+    chosen, seen = [], set(provenance.get(active, ()))
+    alternatives = [item for item in ranked if item != active]
+    for item in alternatives:
+        owners = set(provenance.get(item, ()))
+        if owners - seen:
+            chosen.append(item)
+            seen.update(owners)
+            if len(chosen) == RESERVES:
+                return chosen
+    return (chosen + [item for item in alternatives if item not in chosen])[:RESERVES]
+
+
+def stats_rows(stamp, specs, caches, refresh, results):
+    def row(provider, source, keys):
+        chosen = set().union(*[entry[0] for entry in keys])
+        states = {entry[1] for entry in keys}
+        origins = {entry[2] for entry in keys}
+        received = sum(entry[3] for entry in keys)
+        incompatible = sum(entry[4] for entry in keys)
+        usable = [results.get(identity) for identity in chosen]
+        work = [item for item in usable if item and item["ok"]]
+        failed = sum(item is not None and not item["ok"] for item in usable)
+        counts = Counter(category(item.get("speed")) for item in work)
+        return (stamp, provider, source, "+".join(sorted(states)), "+".join(sorted(origins)),
+                received, received - incompatible - len(chosen), incompatible, len(chosen),
+                len(work) + failed, len(work), failed, len(chosen) - len(work) - failed,
+                *[counts[key] for key in CLASSES])
+
+    by_provider = {}
+    for spec in specs:
+        key, provider = spec["id"], spec["provider"]
+        cache = caches.get(key, {})
+        status, origin = refresh.get(key, ("error", "missing"))
+        entry = ({item["id"] for item in cache.get("records", [])}, status, origin,
+                 cache.get("total", 0), cache.get("incompatible", 0))
+        by_provider.setdefault(provider, []).append(entry)
+        yield row(provider, key, [entry])
+    for provider, entries in by_provider.items():
+        yield row(provider, "TOTAL", entries)
+
+
+def write_stats(stamp, specs, caches, refresh, results):
+    new = not STATS.exists() or STATS.stat().st_size == 0
+    with STATS.open("a", encoding="utf-8", newline="") as stream:
+        writer = csv.writer(stream)
+        if new:
+            writer.writerow(STATS_HEADER)
+        writer.writerows(stats_rows(stamp, specs, caches, refresh, results))
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+class Optimizer:
+    def __init__(self, config, specs):
+        self.config = config
+        self.api = Mihomo(config)
+        self.specs = specs
+        self.slots = test_slots(config)
+        self.caches = {spec["id"]: load_json(cache_path(spec), {}) for spec in specs}
+        self.state = load_json(HISTORY, {})
+        self.history = self.state.setdefault("history", {})
+        self.reserves = self.state.setdefault("reserves", [])
+        self.members = load_json(MEMBERS, {})
+        self.pool = {}
+        self.refresh_report = {}
+
+    def save(self):
+        save_json(HISTORY, self.state)
+
+    def applied_names(self, spec, data, active):
+        path = runtime_path(spec)
+        previous = path.read_bytes() if path.exists() else None
+        if data == previous:
+            return
+        tag = provider_tag(spec)
+        try:
+            atomic_write(path, data)
+            self.api.reload_provider(tag)
+            expected = set(rendered_names(spec, data))
+            if set(self.api.provider(tag)) != expected or self.api.current() != active:
+                raise RuntimeError("Unexpected provider membership or active selector")
+        except IO_ERRORS:
+            if previous is None:
+                path.unlink(missing_ok=True)
+            else:
+                atomic_write(path, previous)
+                self.api.reload_provider(tag)
+            if self.api.current() != active:
+                self.api.select(active)
+            raise
+
+    def refresh(self, *, replace=None):
+        known = inventory(self.specs, self.caches)
+        labels = {(row["source"], row["label"]) for rows in known.values() for row in rows}
+        anchors = {row["anchor"] for rows in known.values() for row in rows}
+        active = self.api.current()
+        retained = {server_name(active), *self.reserves}
+        SOURCE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Downloads are independent; only the main thread touches the live providers.
+        with ThreadPoolExecutor(max_workers=min(3, len(self.specs))) as executor:
+            tasks = {spec["id"]: executor.submit(fetch_feed, spec) for spec in self.specs
+                     if replace is None or spec["id"] == replace}
+            for spec in self.specs:
+                key = spec["id"]
+                if key not in tasks:
+                    self.refresh_report[key] = ("skipped", "cached" if self.caches[key] else "missing")
+                    continue
+                try:
+                    fresh = tasks[key].result()
+                    records = {row["id"]: row for row in unique(fresh["records"])}
+                    pinned = load_json(SOURCE_DIR / (key + ".retained.json"), {})
+                    previous = {row["id"]: row for row in self.caches[key].get("records", [])}
+                    pinned = {identity: row for identity, row in {**pinned, **previous}.items()
+                              if identity not in records and local_name(spec, identity) in retained}
+                    data = render(spec, [*records.values(), *pinned.values()])
+                    # Persist pinned definitions before changing the runtime file. They are pruned
+                    # only after a different working selector has taken over.
+                    if pinned or (SOURCE_DIR / (key + ".retained.json")).exists():
+                        save_json(SOURCE_DIR / (key + ".retained.json"), pinned)
+                    self.applied_names(spec, data, active)
+                    if fresh != self.caches[key]:
+                        save_json(cache_path(spec), fresh)
+                except IO_ERRORS as error:
+                    self.refresh_report[key] = ("error", "cached" if self.caches[key] else "missing")
+                    log(f"{key}: refresh failed ({type(error).__name__}); {self.refresh_report[key][1]}")
+                else:
+                    self.caches[key] = fresh
+                    self.refresh_report[key] = ("ok", "fresh")
+        if replace is None:
+            self.state["last_refresh"] = int(time.time())
+        self.load_pool()
+        pending = self.state.setdefault("pending", {})
+        for identity, records in inventory(self.specs, self.caches).items():
+            if identity not in known:
+                changed = any((row["source"], row["label"]) in labels or row["anchor"] in anchors
+                              for row in records)
+                pending[identity] = 1 if changed else 0
+        for identity in pending.keys() - self.pool.keys():
+            pending.pop(identity)
+        self.save()
+
+    def load_pool(self):
+        profiles = inventory(self.specs, self.caches)
+        eligible = {}
+        excluded = set(excluded_names())
+        excluded_ids = excluded_identities(excluded)
+        # Read each live provider separately. This avoids using direct or alternate
+        # nodes even if a source was unavailable at startup.
+        live = {spec["id"]: self.api.provider(provider_tag(spec)) for spec in self.specs}
+        members = dict(self.members)
+        current = server_name(self.api.current())
+        for identity, records in profiles.items():
+            for row in records:
+                if row["name"] in live[row["source"]]:
+                    members[row["name"]] = {k: row[k] for k in ("label", "provider", "protocol", "id")}
+            usable = [row for row in records if row["name"] in live[row["source"]]
+                      and identity not in excluded_ids and row["label"] not in excluded
+                      and row["name"] not in excluded]
+            if usable:
+                preferred = next((row for row in usable if row["name"] == current), usable[0])
+                eligible[identity] = {**preferred,
+                                      "providers": sorted({row["provider"] for row in records}),
+                                      "sources": sorted({row["source"] for row in records}),
+                                      "export_uri": next((row["uri"] for row in records if "uri" in row), None)}
+        legacy = self.api.provider()
+        live_names = set(legacy).union(*(set(nodes) for nodes in live.values()))
+        members = {name: row for name, row in members.items() if name in live_names}
+        if current not in members and current in legacy:
+            match = next((row for rows in profiles.values() for row in rows if row["label"] == current), None)
+            if match:
+                members[current] = {k: match[k] for k in ("label", "provider", "protocol", "id")}
+        if members != self.members:
+            save_json(MEMBERS, members)
+            self.members = members
+        self.pool = eligible
+
+    @contextmanager
+    def restore_test(self):
+        previous = {group: self.api.current(selector=group) for group, _ in self.slots}
+        try:
+            yield
+        finally:
+            for group, identifier in previous.items():
+                try:
+                    self.api.select(identifier, selector=group)
+                except RuntimeError:
+                    # The preceding refresh may have removed an unpinned test node.
+                    log("could not restore previous TEST selection")
+
+    def via_test(self, name, slot, action):
+        group, proxy = slot
+        identifier = server_id(name)
+        self.api.select(identifier, selector=group)
+        if self.api.current(selector=group) != identifier:
+            raise RuntimeError("TEST selector failed to select requested profile")
+        result = action(proxy)
+        if self.api.current(selector=group) != identifier:
+            raise RuntimeError("TEST selector changed during request")
+        return result
+
+    def check(self, name, slot):
+        try:
+            ok, delay = self.via_test(name, slot, trace)
+            return {"ok": ok, "delay": delay, "at": int(time.time()), "speed": None}
+        except IO_ERRORS:
+            return None
+
+    def remember(self, identity, outcome):
+        if outcome is not None:
+            row = self.pool[identity]
+            last_working = (outcome["at"] if outcome["ok"]
+                            else self.history.get(identity, {}).get("last_working"))
+            self.history[identity] = {**outcome, "last_working": last_working,
+                                      "anchor": row["anchor"], "label": row["label"]}
+
+    def check_all(self, results):
+        identities = list(self.pool)
+        def check_lane(slot, work):
+            for count, identity in enumerate(work, 1):
+                results[identity] = self.check(self.pool[identity]["name"], slot)
+                if count % 50 == 0:
+                    log(f"{slot[0]}: checked {count}/{len(work)}")
+        with ThreadPoolExecutor(max_workers=len(self.slots)) as executor:
+            for task in as_completed([executor.submit(check_lane, slot, identities[index::len(self.slots)])
+                                      for index, slot in enumerate(self.slots)]):
+                task.result()
+
+    def switch(self, candidate, current):
+        if candidate == current:
+            return True
+        try:
+            self.api.select(server_id(candidate))
+            if self.api.current() == server_id(candidate) and trace(self.config["PROXY_URL"])[0]:
+                return True
+        except IO_ERRORS:
+            pass
+        self.api.select(server_id(current))
+        if self.api.current() != server_id(current):
+            raise RuntimeError("Could not restore the work selector")
+        return False
+
+    def optimize(self, mode, started, date):
+        full = mode != "--recheck"
+        results = {}
+        run_kind = {"--force": "force", "--recheck": "recheck"}.get(mode, "nightly")
+        origin = server_name(self.api.current())
+        try:
+            if full:
+                self.refresh()
+            else:
+                self.load_pool()
+            log(f"{run_kind}: {len(self.pool)} unique candidates")
+            with self.restore_test():
+                if full:
+                    self.check_all(results)
+                else:
+                    ordered = sorted((identity for identity in self.pool if identity in self.history
+                                      and self.history[identity]["ok"]),
+                                     key=lambda identity: quality(self.history[identity]))
+                    for identity in ordered[:SPEED_LIMIT]:
+                        results[identity] = self.check(self.pool[identity]["name"], self.slots[0])
+                working = [identity for identity, result in results.items() if result and result["ok"]]
+                best_latency = sorted(working, key=lambda identity: results[identity]["delay"])
+                # Spread the bounded speed samples among available providers.
+                first_by_provider = {}
+                for identity in best_latency:
+                    for provider in self.pool[identity]["providers"]:
+                        first_by_provider.setdefault(provider, identity)
+                speed_plan = list(dict.fromkeys([*first_by_provider.values(), *best_latency]))[:SPEED_LIMIT]
+                for identity in speed_plan:
+                    try:
+                        results[identity]["speed"] = self.via_test(
+                            self.pool[identity]["name"], self.slots[0], download_speed)
+                    except IO_ERRORS:
+                        continue
+            for identity, result in results.items():
+                self.remember(identity, result)
+                if result is not None:
+                    self.state.setdefault("pending", {}).pop(identity, None)
+            ranked = sorted(working, key=lambda identity: (*quality(results[identity]), identity))
+            if any(result is None for result in results.values()) and full:
+                log("some candidates were unverified due to TEST/API errors")
+            selected = next((identity for identity in ranked if self.switch(self.pool[identity]["name"], origin)), None)
+            if selected is None:
+                self.save()
+                return False, False
+            provenance = {identity: self.pool[identity]["providers"] for identity in ranked}
+            backups = reserve_pool(ranked, selected, provenance)
+            if full:
+                self.reserves[:] = [self.pool[identity]["name"] for identity in backups]
+                self.state["last_reserve_check"] = int(time.time())
+                self.state["last_search"] = int(time.time())
+                self.state.pop("refill_tried", None)
+            else:
+                self.reserves[:] = [name for name in self.reserves if name != self.pool[selected]["name"]]
+            self.save()
+            self.write_report(ranked, results, selected, run_kind, date, started, len(speed_plan))
+            retained = False
+            if full and self.config.get("CATALOG_ENABLED") == "1":
+                retained = not self.publish(date, ranked, results, selected, run_kind)
+            log(f"{run_kind}: {len(working)}/{len(self.pool)} working, {len(self.reserves)} reserves, "
+                f"{len(speed_plan)} speed samples, elapsed {int(time.time()) - started}s")
+            return True, retained
+        finally:
+            if full:
+                write_stats(datetime.fromtimestamp(started).astimezone().isoformat(timespec="seconds"),
+                            self.specs, self.caches, self.refresh_report, results)
+
+    def write_report(self, ranked, results, selected, kind, date, started, samples):
+        rows = []
+        counts = Counter()
+        for identity in ranked:
+            item = results[identity]
+            cls = category(item["speed"])
+            counts[cls] += 1
+            rows.append(f"{server_id(self.pool[identity]['name'])}\t{item['delay']}\t"
+                        f"{item['speed'] or 0:.3f}\t{cls}\t{item['at']}\t{int(identity == selected)}\n")
+        atomic_write(STATE / "speed-cache.tsv", "".join(rows).encode())
+        values = {"version": "3.1", "run_kind": kind, "date": date, "epoch": int(time.time()),
+                  "started_epoch": started, "finished_local": datetime.now().astimezone().isoformat(timespec="seconds"),
+                  "refresh": ", ".join(f"{key}: {status}/{origin}"
+                                       for key, (status, origin) in self.refresh_report.items()) or "skipped",
+                  "delay_ok": len(ranked), "delay_total": sum(item is not None for item in results.values()),
+                  "subscription_total": len(self.pool), "speed_tested": samples,
+                  "selected": server_id(self.pool[selected]["name"]), "routing": "unchanged",
+                  "reserves": len(self.reserves), "working": len(ranked)}
+        values.update({key.lower(): counts[key] for key in CLASSES})
+        atomic_write(STATE / "speed-cache.meta", "".join(f"{k}={v}\n" for k, v in values.items()).encode())
+
+    def publish(self, date, ranked, results, selected, kind):
+        ordered = [selected, *[identity for identity in ranked if identity != selected]]
+        entries = [{"class": category(results[identity]["speed"]), **{k: self.pool[identity].get(k)
+                   for k in ("node", "export_uri", "provider", "label", "sources")}} for identity in ordered]
+        payload = {"date": date, "epoch": int(time.time()), "run_kind": kind, "nodes": entries}
+        result = subprocess.run([sys.executable, str(Path(__file__).with_name("catalog-update.py")), "write-multi"],
+                                input=json.dumps(payload).encode(), stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=30)
+        return result.returncode == 0
+
+    def order(self, active):
+        pending = self.state.setdefault("pending", {})
+        active_id = self.members.get(active, {}).get("id")
+        def priority(identity):
+            outcome = self.history.get(identity)
+            if outcome is None:
+                return 3
+            return 2 if outcome["ok"] or outcome.get("last_working") else 4
+
+        return sorted((identity for identity, row in self.pool.items()
+                       if row["name"] != active and identity != active_id),
+                      key=lambda identity: (pending.get(identity, priority(identity)),
+                                            quality(self.history.get(identity, {})), identity))
+
+    def reserve_outcome(self, name):
+        result = self.check(name, self.slots[0])
+        identity = self.members.get(name, {}).get("id")
+        if result and identity in self.pool:
+            if result["ok"]:
+                result["speed"] = self.history.get(identity, {}).get("speed")
+            self.remember(identity, result)
+        return result
+
+    def refill(self, active, working, *, emergency=False, cached_only=False):
+        now = int(time.time())
+        pending = self.state.setdefault("pending", {})
+        due = now - self.state.get("last_search", 0) >= HOUR
+        if emergency:
+            due = now - self.state.get("emergency_search", 0) >= HOUR
+        plan = self.order(active)
+        reserve_ids = {self.members.get(name, {}).get("id") for name in self.reserves}
+        tested = set()
+
+        def accept(name):
+            nonlocal active, working
+            if not working:
+                if not self.switch(name, active):
+                    return False
+                notify("--notify-switch", server_id(active), server_id(name), "ChatGPT Trace")
+                active, working = name, True
+                self.reserves[:] = [item for item in self.reserves if item != name]
+                self.state["last_search"] = 0
+            elif name != active and name not in self.reserves and len(self.reserves) < RESERVES:
+                self.reserves.append(name)
+            return True
+
+        if not working:
+            # A reserve must pass a trace through TEST before the work selector is changed.
+            alternatives = list(self.reserves)
+            if cached_only:
+                alternatives = [self.pool[item]["name"] for item in plan if self.history.get(item, {}).get("ok")]
+                alternatives = list(dict.fromkeys([*alternatives, *self.reserves]))
+                alternatives.sort(key=lambda name:
+                                  quality(self.history.get(self.members.get(name, {}).get("id"), {})))
+            for name in alternatives:
+                tested.add(name)
+                result = self.reserve_outcome(name)
+                if result and result["ok"] and accept(name):
+                    break
+                if name in self.reserves and result and not result["ok"]:
+                    self.reserves.remove(name)
+        if cached_only:
+            return working
+        if due and (not working or len(self.reserves) < RESERVES):
+            self.state["last_search"] = now
+            if emergency and not working:
+                self.state["emergency_search"] = now
+        attempted = set(self.state.get("refill_tried", []))
+        if not set(plan).difference(attempted, reserve_ids):
+            attempted.clear()
+        budget = DAY_SEARCH_LIMIT
+        for identity in plan:
+            name = self.pool[identity]["name"]
+            mandatory = identity in pending
+            needed = due and (not working or (len(self.reserves) < RESERVES
+                                                and budget > 0 and identity not in attempted))
+            if not (mandatory or needed) or name in tested or (identity in reserve_ids and not mandatory):
+                continue
+            if working and needed and not mandatory:
+                budget -= 1
+            attempted.add(identity)
+            outcome = self.reserve_outcome(name)
+            pending.pop(identity, None)
+            if outcome is None:
+                continue
+            if outcome["ok"]:
+                accept(name)
+            elif name in self.reserves:
+                self.reserves.remove(name)
+        if len(self.reserves) < RESERVES:
+            self.state["refill_tried"] = sorted(attempted.intersection(self.pool))
+        else:
+            self.state.pop("refill_tried", None)
+        return working
+
+    def watchdog(self, mode):
+        self.load_pool()
+        identifier = self.api.current()
+        active = server_name(identifier)
+        if mode == "--speed-current":
+            speeds = [download_speed(self.config["PROXY_URL"]) for _ in range(3)]
+            values = sorted(value for value in speeds if value is not None)
+            median = values[len(values) // 2] if values else None
+            identity = self.members.get(active, {}).get("id")
+            delay = self.history.get(identity, {}).get("delay", 0)
+            if self.api.current() != identifier:
+                raise RuntimeError("Work selector changed")
+            print(f"SPEED_CURRENT|{identifier}|{delay}|"
+                  + "|".join(f"{value or 0:.1f}" for value in [*speeds, median]) + "|" + category(median))
+            return 0
+        if mode == "--deep-check":
+            result = curl(self.config["PROXY_URL"], DEEP, os.devnull, "%{http_code} %{size_download}", 10)
+            return int(result.returncode != 0 or result.stdout.split() != [b"200", b"65536"])
+        excluded = set(excluded_names())
+        excluded_ids = excluded_identities(excluded)
+
+        def allowed(name):
+            member = self.members.get(name, {})
+            return name not in excluded and member.get("label") not in excluded and member.get("id") not in excluded_ids
+
+        original_reserves = len(self.reserves)
+        self.reserves[:] = [name for name in self.reserves
+                            if name != active and name in self.members and allowed(name)]
+        now = int(time.time())
+        active_ok = allowed(active) and trace(self.config["PROXY_URL"])[0] and self.api.current() == identifier
+        if not active_ok and mode == "normal":
+            time.sleep(2)
+            active_ok = allowed(active) and trace(self.config["PROXY_URL"])[0] and self.api.current() == identifier
+        if mode == "--switch-cached":
+            with self.restore_test():
+                switched = self.refill(active, False, cached_only=True)
+            self.save()
+            if switched:
+                new = self.api.current()
+                record = self.history.get(self.members.get(server_name(new), {}).get("id"), {})
+                speed = record.get("speed")
+                print(f"SWITCH_CACHED_OK|{identifier}|{new}|{speed or 0:.1f}|{category(speed)}")
+                return 0
+            print("SWITCH_CACHED_ERROR|no-working-alternative")
+            return 3
+
+        if active_ok:
+            self.state.pop("emergency_search", None)
+        emergency = not active_ok
+        refresh_due = now - self.state.get("last_refresh", 0) >= HOUR
+        reserve_check_due = now - self.state.get("last_reserve_check", 0) >= HOUR
+        search_due = now - self.state.get("last_search", 0) >= HOUR
+        if mode == "--reselect" or len(self.reserves) < original_reserves:
+            self.state["last_search"] = 0
+            search_due = True
+        if (active_ok and not (refresh_due or reserve_check_due or self.state.get("pending")
+                              or (search_due and len(self.reserves) < RESERVES))):
+            return 0
+
+        if emergency:
+            with self.restore_test():
+                active_ok = self.refill(active, False, emergency=True)
+            active = server_name(self.api.current())
+        if refresh_due:
+            self.refresh()
+            self.save()
+        with self.restore_test():
+            if reserve_check_due:
+                for name in list(self.reserves):
+                    result = self.reserve_outcome(name)
+                    if result and not result["ok"]:
+                        self.reserves.remove(name)
+                        self.state["last_search"] = 0
+                self.state["last_reserve_check"] = now
+            if active_ok or self.state.get("pending"):
+                active_ok = self.refill(active, active_ok, emergency=not active_ok)
+        self.save()
+        return 0 if active_ok else 1
+
+
+def fetch_feed(spec):
+    return parse_feed(spec, download(spec))
+
+
+def rendered_names(spec, data):
+    if spec["format"] == "yaml":
+        identities = (row["name"] for row in json.loads(data)["proxies"])
+    else:
+        identities = (urlsplit(line).fragment for line in data.decode().splitlines() if "://" in line)
+    return [local_name(spec, identity) for identity in identities]
+
+
+def date_context(config):
+    zone = config["NIGHT_TZ"]
+    env = os.environ.copy()
+    if zone != "LOCAL":
+        env["TZ"] = zone
+    date, hour = subprocess.check_output(["date", "+%Y-%m-%d %H"], env=env, text=True).split()
+    return date, hour, zone
+
+
+def due_nightly(config, now, date, hour, zone):
+    if hour != config["NIGHT_HOUR"]:
+        return False
+    marker = STATE / "nightly-last-date"
+    fields = marker.read_text().split() if marker.exists() else []
+    if fields and fields[0] >= date:
+        return False
+    if len(fields) == 3 and fields[1].isdigit() and fields[2] != zone and now - int(fields[1]) < 86400:
+        return False
+    return True
+
+
+def main(arguments):
+    command, *args = arguments
+    mode = args[0] if args else "normal"
+    if command not in ("optimize", "watchdog") or mode not in {
+        "optimize": ("normal", "--force", "--recheck", "--set-subscription"),
+        "watchdog": ("normal", "--reselect", "--speed-current", "--switch-cached", "--deep-check"),
+    }[command]:
+        return 2
+    config = load_config()
+    now = int(time.time())
+    date, hour, zone = date_context(config)
+    if command == "optimize" and mode == "normal" and not due_nightly(config, now, date, hour, zone):
+        return 0
+    with ExitStack() as stack:
+        wait = 0 if mode == "normal" else 60
+        if command == "optimize":
+            stack.enter_context(lock(LOCKS[0]))
+        stack.enter_context(lock(LOCKS[1], wait))
+        optimizer = Optimizer(config, sources())
+        if command == "watchdog":
+            return optimizer.watchdog(mode)
+        if mode == "--set-subscription":
+            if len(args) != 2:
+                return 3
+            return replace_source(optimizer, args[1], sys.stdin.readline(4098).removesuffix("\n"))
+        if mode == "normal":
+            if not due_nightly(config, now, date, hour, zone):
+                return 0
+            if now - optimizer.state.get("nightly_attempt", 0) < 600:
+                return 0
+            optimizer.state["nightly_attempt"] = now
+            optimizer.save()
+        ok, retained = optimizer.optimize(mode, now, date)
+        if ok and mode in ("normal", "--force"):
+            atomic_write(STATE / "nightly-last-date", f"{date} {int(time.time())} {zone}\n".encode())
+    if mode != "--recheck":
+        if ok:
+            notify("--notify-nightly", retained=retained)
+        else:
+            notify("--notify-nightly-error", "Нет рабочих серверов. Рабочая конфигурация и подписка Home сохранены.")
+    return 0 if ok else 1
+
+
+def replace_source(optimizer, key, url):
+    from providers import MANIFEST
+
+    try:
+        spec = next(spec for spec in optimizer.specs if spec["id"] == key)
+        url = relay_url(url)
+    except (StopIteration, ValueError):
+        return 3
+    original = spec["url"]
+    spec["url"] = url
+    optimizer.refresh(replace=key)
+    if optimizer.refresh_report[key][0] != "ok":
+        spec["url"] = original
+        return 3
+    save_json(MANIFEST, optimizer.specs)
+    optimizer.save()
+    return 0
+
+
+def stop(*_):
+    raise KeyboardInterrupt
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Busy:
+        sys.exit(0 if len(sys.argv) == 2 else 2)
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except IO_ERRORS as error:
+        log(f"operation failed ({type(error).__name__})")
+        if sys.argv[1:] in (["optimize"], ["optimize", "--force"]):
+            notify("--notify-nightly-error", "Ошибка цикла оптимизации. Подробности в локальном журнале.")
+        sys.exit(1)
