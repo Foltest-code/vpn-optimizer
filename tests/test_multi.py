@@ -58,6 +58,44 @@ class MultiTests(unittest.TestCase):
         rendered = providers.render(SPEC, providers.unique(cache["records"])).decode().strip()
         self.assertEqual(rendered.split("#")[0], uri.split("#")[0])
 
+    def test_mixed_feed_keeps_native_parameters_and_names_independent_of_labels(self):
+        spec = {**SPEC, "format": "base64-uri", "url": "https://home.example/feed/key",
+                "xeovo_reality": True}
+        vmess = {"ps": "same", "add": "example.com", "port": "443", "id": UUID, "tls": "tls"}
+        uri = "vmess://" + base64.b64encode(json.dumps(vmess).encode()).decode()
+        duplicate = "vmess://" + base64.b64encode(json.dumps({**vmess, "ps": "other"}).encode()).decode()
+        lines = [REALITY + "#same", uri, duplicate, "trojan://pass@example.com:443?sni=t.test#same",
+                 "ss://YWVzLTEyOC1nY206cGFzcw@example.com:443#same",
+                 "hy2://pass@example.com:443?sni=h.test#same", "https://example.com"]
+        cache = providers.parse_feed(spec, base64.urlsafe_b64encode("\n".join(lines).encode()).rstrip(b"="))
+        records = providers.unique(cache["records"])
+        self.assertEqual((cache["total"], cache["incompatible"], len(records)), (7, 1, 5))
+        self.assertEqual([row["protocol"] for row in records],
+                         ["vless", "vmess", "trojan", "ss", "hysteria2"])
+        self.assertTrue(records[0]["mlkem"])
+        original = providers.vless_identity(REALITY + "&support-x25519mlkem768=true")
+        self.assertEqual((records[0]["id"], records[0]["anchor"]), original)
+        payload = providers.render(spec, records)
+        self.assertEqual(multi.rendered_names(spec, payload),
+                         [providers.local_name(spec, row["id"]) for row in records])
+        self.assertIn(REALITY.encode() + b"#", payload)
+        explicit = providers.uri_record(spec, REALITY + "&support-x25519mlkem768=false")
+        self.assertFalse(explicit["mlkem"])
+
+    def test_https_sources_keep_google_relay_redirect_restrictions(self):
+        direct = "https://home.example:8443/feed/key"
+        self.assertEqual(providers.source_url(direct), direct)
+        for invalid in ("http://home.example/feed/key", "https://user@home.example/feed/key",
+                        "https://script.google.com/other", "https://script.googleusercontent.com/key"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                providers.source_url(invalid)
+        with patch.object(providers, "run", return_value=b"302\nhttps://elsewhere.example/feed") as run:
+            with self.assertRaises(ValueError):
+                providers.download(SPEC)
+            self.assertEqual(run.call_count, 1)
+            self.assertIn("--noproxy", run.call_args.args[0])
+            self.assertNotIn("--insecure", run.call_args.args[0])
+
     def test_provider_totals_do_not_double_count_or_misstate_unchecked(self):
         specs = [SPEC, {**SPEC, "id": "native"}]
         caches = {"expanded": {"records": [{"id": "a"}, {"id": "b"}, {"id": "b"}],

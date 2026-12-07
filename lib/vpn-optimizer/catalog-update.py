@@ -319,15 +319,14 @@ def main():
             return 0
 
         config = load_config()
-        if command == "serve":
-            serve(config.get("CATALOG_ACCESS_TOKEN", ""))
-            return 0
-
         enabled = config.get("CATALOG_ENABLED", "0")
         if enabled == "0":
             return 0
         if enabled != "1":
             raise CatalogError("CATALOG_ENABLED must be 0 or 1")
+        if command == "serve":
+            serve(config.get("CATALOG_ACCESS_TOKEN", ""))
+            return 0
         if command == "write-multi":
             write_multi(json.load(sys.stdin))
             return 0

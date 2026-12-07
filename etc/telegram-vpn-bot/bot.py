@@ -595,7 +595,7 @@ def speedcache_report_html(title="VPN Optimizer — speed-cache"):
         "skipped": "без обновления (recheck)" if run_kind == "recheck" else "неизвестно",
     }.get(refresh, "неизвестно")
 
-    if MULTI and meta.get("version") == "3.1":
+    if MULTI and meta.get("version") in ("3.1", "3.1.1"):
         refresh_text = refresh
     routing_text = "без изменений" if meta.get("routing") == "unchanged" else "—"
 
@@ -616,7 +616,7 @@ def speedcache_report_html(title="VPN Optimizer — speed-cache"):
         "* выбранный сервер",
     ]
 
-    if MULTI and meta.get("version") == "3.1":
+    if MULTI and meta.get("version") in ("3.1", "3.1.1"):
         summary.extend(["", f"Рабочих: {meta.get('working', '?')} · резервов: {meta.get('reserves', '?')}"
                             f" · без замера скорости: {meta.get('unmeasured', '?')}"])
         if len(display_rows) < len(rows):
@@ -720,7 +720,7 @@ if MULTI:
                  + """/recheck — перепроверить скорость до 12 подтверждённых кандидатов через TEST
 /switch — выбрать подтверждённую альтернативу и проверить её через ChatGPT Trace
 /speedcache — показать последнее сохранённое измерение
-/getsubscription [источник] — посмотреть источники и ссылку Google Relay
+/getsubscription [источник] — посмотреть источники и ссылку подписки
 /setsubscription <источник> <URL> — заменить подписку одного источника
 /exclude — исключить текущий сервер и выбрать новый
 /excluded — показать исключённые серверы
@@ -1025,7 +1025,7 @@ def process_message(message):
         if MULTI:
             parts = argument.split()
             if len(parts) != 2:
-                send_message(chat_id, "Используй /setsubscription <источник> <URL Google Relay>.")
+                send_message(chat_id, "Используй /setsubscription <источник> <HTTPS URL>.")
             else:
                 source, url = parts
                 Thread(target=set_subscription, args=(chat_id, url, source), daemon=True).start()

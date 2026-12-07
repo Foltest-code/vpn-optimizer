@@ -1,5 +1,5 @@
 #!/opt/bin/python3
-"""Install the multi-provider configuration on Home, or restore its previous version."""
+"""Migrate a router to the multi-provider configuration or restore its previous version."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import json
@@ -19,7 +19,7 @@ from common import CONFIG_FILE, load_config
 from mihomo import Mihomo, atomic_write, server_name
 from multi import (LOCKS, MEMBERS, HISTORY, STATS, Busy, Optimizer, fetch_feed, lock,
                    rendered_names, stop, test_slots, trace)
-from providers import (IO_ERRORS, MANIFEST, SOURCE_DIR, STATE, cache_path, provider_tag,
+from providers import (IO_ERRORS, MANIFEST, SOURCE_DIR, STATE, cache_path, provider_override, provider_tag,
                        render, runtime_path, save_json, sources, unique)
 from subscription import CONFIG, MIHOMO, YQ, run
 
@@ -47,7 +47,7 @@ def versioned_paths(specs):
     return paths
 
 
-def snapshot(specs, active, test):
+def snapshot(specs, active, test, *, vpn_working=True):
     backup = Path(tempfile.mkdtemp(prefix="rollback-3.1-", dir=STATE))
     records = []
     for path in versioned_paths(specs):
@@ -60,7 +60,8 @@ def snapshot(specs, active, test):
             records.append([str(path), stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid])
         else:
             records.append([str(path), None, None, None])
-    save_json(backup / "backup.json", {"paths": records, "active": active, "test": test})
+    save_json(backup / "backup.json", {"paths": records, "active": active, "test": test,
+                                     "vpn_working": vpn_working})
     return backup
 
 
@@ -89,12 +90,14 @@ def restore(backup):
     reload_config(api)
     api.select(data["active"])
     api.select(data["test"], test=True)
-    if api.current() != data["active"] or not trace(config["PROXY_URL"])[0]:
+    if api.current() != data["active"] or api.current(test=True) != data["test"]:
+        raise RuntimeError("Could not restore the original selectors")
+    if data.get("vpn_working", True) and not trace(config["PROXY_URL"])[0]:
         raise RuntimeError("Original selector did not pass ChatGPT Trace")
     bot_restart(config)
 
 
-def add_providers(conf, config, specs):
+def add_providers(conf, config, specs, *, replace_legacy=False):
     all_providers = conf["proxy-providers"]
     groups = {group["name"]: group for group in conf["proxy-groups"]}
     legacy = config["PROVIDER"]
@@ -103,12 +106,17 @@ def add_providers(conf, config, specs):
         if tag in all_providers:
             raise ValueError("Optimizer provider already configured")
         all_providers[tag] = {"type": "file", "path": "./providers/" + runtime_path(spec).name,
-                              "override": {"additional-prefix": "[" + spec["prefix"] + "] "}}
+                              "override": provider_override(spec)}
+    use = tags if replace_legacy else [legacy, *tags]
     for key in ("SELECTOR", "TEST_SELECTOR"):
         group = groups[config[key]]
         if group.get("type") != "select" or group.get("use") != [legacy] or group.get("proxies"):
             raise ValueError("Migration requires the original file-provider selectors")
-        group["use"].extend(tags)
+        group["use"] = use.copy()
+    if replace_legacy:
+        if any(legacy in group.get("use", []) for group in groups.values()):
+            raise ValueError("Another Mihomo group still uses the legacy provider")
+        del all_providers[legacy]
     listeners = conf["listeners"]
     for key, proxy in (("SELECTOR", "PROXY_URL"), ("TEST_SELECTOR", "TEST_PROXY_URL")):
         address = urlsplit(config[proxy])
@@ -120,33 +128,36 @@ def add_providers(conf, config, specs):
         address = urlsplit(proxy)
         if group in groups or any(item.get("name") == group or item.get("port") == address.port for item in listeners):
             raise ValueError("Additional test group or loopback port already in use")
-        conf["proxy-groups"].append({"name": group, "type": "select", "use": [legacy, *tags]})
+        conf["proxy-groups"].append({"name": group, "type": "select", "use": use.copy()})
         listeners.append({"name": group, "type": "mixed", "listen": address.hostname,
                           "port": address.port, "proxy": group})
     return conf
 
 
-def migrate(manifest):
+def migrate(manifest, *, replace_legacy=False):
     config = load_config()
     if config.get("MULTI_PROVIDER") == "1":
         raise ValueError("Multi-provider migration is already enabled")
     specs = sources(manifest)
+    if replace_legacy and len(specs) != 1:
+        raise ValueError("Replacing the legacy provider requires a single source")
     api = Mihomo(config)
-    if not trace(config["PROXY_URL"])[0]:
-        raise RuntimeError("Current Home VPN did not pass ChatGPT Trace")
-    print("Current Home VPN passed ChatGPT Trace", flush=True)
+    vpn_working = trace(config["PROXY_URL"])[0]
+    if not vpn_working and not replace_legacy:
+        raise RuntimeError("Current VPN did not pass ChatGPT Trace")
     with ThreadPoolExecutor(max_workers=min(3, len(specs))) as executor:
         prepared = list(executor.map(fetch_feed, specs))
-    print("Validated independent Relay snapshots", flush=True)
+    print("Validated independent subscription snapshots", flush=True)
     with ExitStack() as stack:
         for path in LOCKS:
             stack.enter_context(lock(path, 60))
         active, test = api.current(), api.current(test=True)
-        backup = snapshot(specs, active, test)
+        backup = snapshot(specs, active, test, vpn_working=vpn_working)
         print(f"Rollback directory {backup}", flush=True)
         try:
             conf = json.loads(run([YQ, "-o=json", ".", str(CONFIG)]))
-            encoded = json.dumps(add_providers(conf, config, specs), ensure_ascii=False).encode() + b"\n"
+            add_providers(conf, config, specs, replace_legacy=replace_legacy)
+            encoded = json.dumps(conf, ensure_ascii=False).encode() + b"\n"
             SOURCE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
             for spec, cache in zip(specs, prepared):
                 atomic_write(runtime_path(spec), render(spec, unique(cache["records"])))
@@ -157,33 +168,42 @@ def migrate(manifest):
                 run([MIHOMO, "-t", "-d", str(CONFIG.parent), "-f", trial.name], timeout=45)
             atomic_write(CONFIG, encoded)
             reload_config(api)
-            if api.current() != active:
-                api.select(active)
-            api.select(test, test=True)
+            if not replace_legacy:
+                if api.current() != active:
+                    api.select(active)
+                api.select(test, test=True)
             for spec in specs:
                 data = runtime_path(spec).read_bytes()
                 if set(api.provider(provider_tag(spec))) != set(rendered_names(spec, data)):
                     raise RuntimeError("Mihomo did not import all expected source profiles")
+            original = Path(CONFIG_FILE).read_text().splitlines()
+            if replace_legacy:
+                config["PROVIDER"] = provider_tag(specs[0])
+                config["CATALOG_ENABLED"] = "0"
+                original = [line for line in original
+                            if line.strip().partition("=")[0] not in ("PROVIDER", "CATALOG_ENABLED")]
+                original += [f'PROVIDER={config["PROVIDER"]}', "CATALOG_ENABLED=0"]
             optimizer = Optimizer(config, specs)
-            for slot in optimizer.slots:
-                if not optimizer.via_test(server_name(active), slot, trace)[0]:
-                    raise RuntimeError("A TEST listener did not pass ChatGPT Trace")
-            api.select(test, test=True)
-            if api.current() != active or not trace(config["PROXY_URL"])[0]:
-                raise RuntimeError("Original active profile did not pass ChatGPT Trace")
+            if not replace_legacy:
+                for slot in optimizer.slots:
+                    if not optimizer.via_test(server_name(active), slot, trace)[0]:
+                        raise RuntimeError("A TEST listener did not pass ChatGPT Trace")
+                api.select(test, test=True)
+                if api.current() != active or not trace(config["PROXY_URL"])[0]:
+                    raise RuntimeError("Original active profile did not pass ChatGPT Trace")
             subprocess.run(["/bin/sh", str(ROOT / "tools/install.sh")], check=True, timeout=30)
             save_json(MANIFEST, specs)
             optimizer.load_pool()
             optimizer.state["last_refresh"] = int(time.time())
             optimizer.save()
-            original = Path(CONFIG_FILE).read_bytes().rstrip(b"\n")
-            atomic_write(Path(CONFIG_FILE), original + b"\nMULTI_PROVIDER=1\n")
+            original = [line for line in original if line.strip().partition("=")[0] != "MULTI_PROVIDER"]
+            atomic_write(Path(CONFIG_FILE), ("\n".join([*original, "MULTI_PROVIDER=1"]) + "\n").encode())
             bot_restart(config)
         except (Exception, KeyboardInterrupt):
-            print("Migration failed, restoring previous Home configuration", flush=True)
+            print("Migration failed, restoring previous configuration", flush=True)
             restore(backup)
             raise
-        print("Migration completed with the original active profile", flush=True)
+        print("Migration completed", flush=True)
 
 
 if __name__ == "__main__":
@@ -197,10 +217,12 @@ if __name__ == "__main__":
                 for path in LOCKS:
                     stack.enter_context(lock(path, 60))
                 restore(Path(sys.argv[2]).resolve())
+        elif len(sys.argv) == 3 and sys.argv[1] == "--replace-legacy":
+            migrate(Path(sys.argv[2]).resolve(), replace_legacy=True)
         elif len(sys.argv) == 2:
             migrate(Path(sys.argv[1]).resolve())
         else:
             sys.exit(2)
     except (Busy, KeyboardInterrupt) + IO_ERRORS as error:
-        print(f"Home migration error ({type(error).__name__}); see result above", file=sys.stderr)
+        print(f"Optimizer migration error ({type(error).__name__}); see result above", file=sys.stderr)
         sys.exit(1)

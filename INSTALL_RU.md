@@ -1,4 +1,4 @@
-# Установка VPN Optimizer 3.1
+# Установка VPN Optimizer 3.1.1
 
 ## Home, много провайдеров в 3.1
 
@@ -13,6 +13,12 @@
 Добавьте каждому объекту свой `url` Google Apps Script Relay и задайте владельца root и права `0600`. Из корня проекта на Home выполните `/opt/bin/python3 tools/migrate-home.py /защищённый/путь/sources.json`. Скрипт проверяет текущий VPN, сохраняет файлы и выбор сервера для отката, тестирует конфигурацию ядра и проверяет исходный профиль после применения. Рабочие правила XKeen и cron остаются в прежнем виде. Манифест установленной системы хранится в `/opt/etc/vpn-optimizer-sources.json`.
 
 Для приёмки запустите `/opt/bin/vpn-optimize.sh --force` и `/opt/bin/python3 /opt/lib/vpn-optimizer/preflight.py`. Результаты цикла находятся в `/opt/var/lib/vpn-optimizer/provider-stats.csv`, а диагностический Deep Check доступен через `/opt/bin/vpn-watchdog.sh --deep-check`. Для отката запустите `/opt/bin/python3 tools/migrate-home.py --rollback /opt/var/lib/vpn-optimizer/rollback-3.1-…`, подставив каталог, выведенный во время миграции.
+
+## Подключение единственного HTTPS-источника
+
+В манифесте с владельцем root и правами `0600` укажите один источник с полями `id`, `provider`, `prefix`, `url` и `format`. Для смешанного Base64-списка URI задайте `"format": "base64-uri"`. Mihomo 1.19.34 импортирует профили из локального файла. Если VLESS REALITY требует ML-KEM и ссылка не передаёт этот параметр, задайте для источника `"xeovo_reality": true`. Явное значение в URI имеет приоритет. Optimizer загружает источник напрямую и проверяет TLS.
+
+Команда `/opt/bin/python3 tools/migrate-home.py --replace-legacy /защищённый/путь/sources.json` заменяет прежний VPN-провайдер и оставляет действующие правила и задания cron. Она требует работающий локальный API Mihomo и допускает, что текущий VPN не проходит проверку. Далее выполните `/opt/bin/vpn-optimize.sh --force` и проверьте результат через preflight. Миграция устанавливает `CATALOG_ENABLED=0`. Если обработчик публикации уже запущен, остановите его и уберите правило входящего HTTPS для каталога.
 
 Дальнейшие разделы описывают однопровайдерный режим 3.0.x.
 

@@ -1,4 +1,4 @@
-"""VPN Optimizer 3.1 scheduling, benchmarking and recovery."""
+"""VPN Optimizer multi-provider scheduling, benchmarking and recovery."""
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, contextmanager
@@ -18,9 +18,9 @@ from urllib.parse import urlsplit
 
 from common import load_config
 from mihomo import Mihomo, atomic_write, excluded_names, server_id, server_name
-from providers import (STATE, SOURCE_DIR, IO_ERRORS, cache_path, download, inventory, load_json,
-                       local_name, parse_feed, provider_tag, relay_url, render, runtime_path,
-                       save_json, sources, unique)
+from providers import (STATE, SOURCE_DIR, IO_ERRORS, MLKEM_SUFFIX, cache_path, download, inventory,
+                       load_json, local_name, parse_feed, provider_tag, render, runtime_path,
+                       save_json, source_url, sources, unique, uri_frame)
 
 TRACE = "https://chatgpt.com/cdn-cgi/trace"
 SPEED = "https://speed.cloudflare.com/__down?bytes=5242880"
@@ -477,7 +477,7 @@ class Optimizer:
             rows.append(f"{server_id(self.pool[identity]['name'])}\t{item['delay']}\t"
                         f"{item['speed'] or 0:.3f}\t{cls}\t{item['at']}\t{int(identity == selected)}\n")
         atomic_write(STATE / "speed-cache.tsv", "".join(rows).encode())
-        values = {"version": "3.1", "run_kind": kind, "date": date, "epoch": int(time.time()),
+        values = {"version": "3.1.1", "run_kind": kind, "date": date, "epoch": int(time.time()),
                   "started_epoch": started, "finished_local": datetime.now().astimezone().isoformat(timespec="seconds"),
                   "refresh": ", ".join(f"{key}: {status}/{origin}"
                                        for key, (status, origin) in self.refresh_report.items()) or "skipped",
@@ -680,6 +680,9 @@ def fetch_feed(spec):
 def rendered_names(spec, data):
     if spec["format"] == "yaml":
         identities = (row["name"] for row in json.loads(data)["proxies"])
+    elif spec["format"] == "base64-uri":
+        identities = (uri_frame(line)[0].removesuffix(MLKEM_SUFFIX)
+                      for line in data.decode().splitlines() if "://" in line)
     else:
         identities = (urlsplit(line).fragment for line in data.decode().splitlines() if "://" in line)
     return [local_name(spec, identity) for identity in identities]
@@ -754,7 +757,7 @@ def replace_source(optimizer, key, url):
 
     try:
         spec = next(spec for spec in optimizer.specs if spec["id"] == key)
-        url = relay_url(url)
+        url = source_url(url)
     except (StopIteration, ValueError):
         return 3
     original = spec["url"]

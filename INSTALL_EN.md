@@ -1,4 +1,4 @@
-# Install VPN Optimizer 3.1
+# Install VPN Optimizer 3.1.1
 
 ## Home multi-provider migration in 3.1
 

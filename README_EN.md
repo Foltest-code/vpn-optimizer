@@ -1,4 +1,4 @@
-# VPN Optimizer 3.1
+# VPN Optimizer 3.1.1
 
 **English** · [Русский](README_RU.md)
 

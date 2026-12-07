@@ -96,7 +96,7 @@ def main(argv=None):
                 if set(group["all"]) != expected or group["now"] not in expected:
                     raise ValueError("Unexpected group membership")
 
-        check("локальные источники Relay и состав рабочих и тестовых групп", multi_selectors)
+        check("локальные источники подписок и состав рабочих и тестовых групп", multi_selectors)
     else:
         check("обе группы Mihomo используют заданную подписку", lambda: check_selectors(api))
 
