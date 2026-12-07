@@ -125,6 +125,36 @@ class MultiTests(unittest.TestCase):
             optimizer.via_test("target", ("TEST", "http://127.0.0.1:17891"), action)
         optimizer.api.select.assert_called_once_with("ntarget", selector="TEST")
 
+    def test_compact_state_keeps_current_profiles_and_the_pinned_reserve(self):
+        record = providers.uri_record(SPEC, REALITY)
+        name = providers.local_name(SPEC, record["id"])
+        reserve = "[PREMIER-V] retained"
+        with patch.object(multi, "load_json", return_value={}), patch.object(multi, "save_json"):
+            config = {"PROVIDER": "legacy", "TEST_PROXY_URL": "http://127.0.0.1:17891",
+                      "TEST_SELECTOR": "TEST", "HISTORICAL_STATS": "0"}
+            optimizer = multi.Optimizer(config, [SPEC])
+            optimizer.caches[SPEC["id"]] = {"records": [record]}
+            optimizer.api = Mock()
+            optimizer.api.current.return_value = multi.server_id(name)
+            optimizer.api.provider.return_value = {name: "Vless", reserve: "Vless"}
+            optimizer.members[reserve] = {"id": "pinned"}
+            optimizer.reserves.append(reserve)
+            outcome = {"ok": True, "at": 123, "delay": 10, "speed": None}
+            optimizer.history.update({record["id"]: {**outcome, "label": "old"},
+                                      "pinned": outcome.copy(), "obsolete": outcome.copy()})
+            optimizer.load_pool()
+            self.assertEqual(optimizer.history, {record["id"]: outcome, "pinned": outcome})
+            self.assertIn(record["id"], optimizer.pool)
+
+    def test_identical_private_write_preserves_the_file(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            providers.save_json(path, {"active": "a"})
+            before = path.stat()
+            providers.save_json(path, {"active": "a"})
+            self.assertEqual(path.stat().st_ino, before.st_ino)
+            self.assertEqual(path.stat().st_mtime_ns, before.st_mtime_ns)
+
     def test_refresh_pins_active_profile_and_retains_independent_failed_cache(self):
         other = {**SPEC, "id": "other", "prefix": "OTHER"}
         old_uri = REALITY + "#Former"

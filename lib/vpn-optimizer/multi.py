@@ -214,6 +214,8 @@ def write_stats(stamp, specs, caches, refresh, results):
 class Optimizer:
     def __init__(self, config, specs):
         self.config = config
+        self.historical_stats = config.get("HISTORICAL_STATS", "1") == "1"
+        self.diagnostic_logging = config.get("DIAGNOSTIC_LOGGING", "1") == "1"
         self.api = Mihomo(config)
         self.specs = specs
         self.slots = test_slots(config)
@@ -268,17 +270,22 @@ class Optimizer:
                     continue
                 try:
                     fresh = tasks[key].result()
+                    if not self.historical_stats:
+                        fresh.pop("raw", None)
                     records = {row["id"]: row for row in unique(fresh["records"])}
-                    pinned = load_json(SOURCE_DIR / (key + ".retained.json"), {})
+                    pinned_path = SOURCE_DIR / (key + ".retained.json")
+                    pinned = load_json(pinned_path, {})
                     previous = {row["id"]: row for row in self.caches[key].get("records", [])}
                     pinned = {identity: row for identity, row in {**pinned, **previous}.items()
                               if identity not in records and local_name(spec, identity) in retained}
                     data = render(spec, [*records.values(), *pinned.values()])
                     # Persist pinned definitions before changing the runtime file. They are pruned
                     # only after a different working selector has taken over.
-                    if pinned or (SOURCE_DIR / (key + ".retained.json")).exists():
-                        save_json(SOURCE_DIR / (key + ".retained.json"), pinned)
+                    if pinned or (self.historical_stats and pinned_path.exists()):
+                        save_json(pinned_path, pinned)
                     self.applied_names(spec, data, active)
+                    if not self.historical_stats and not pinned:
+                        pinned_path.unlink(missing_ok=True)
                     if fresh != self.caches[key]:
                         save_json(cache_path(spec), fresh)
                 except IO_ERRORS as error:
@@ -334,6 +341,14 @@ class Optimizer:
             save_json(MEMBERS, members)
             self.members = members
         self.pool = eligible
+        if not self.historical_stats:
+            retained = profiles.keys() | {members[name]["id"] for name in (current, *self.reserves)
+                                           if name in members}
+            for identity in self.history.keys() - retained:
+                del self.history[identity]
+            for record in self.history.values():
+                record.pop("anchor", None)
+                record.pop("label", None)
 
     @contextmanager
     def restore_test(self):
@@ -368,18 +383,20 @@ class Optimizer:
 
     def remember(self, identity, outcome):
         if outcome is not None:
-            row = self.pool[identity]
             last_working = (outcome["at"] if outcome["ok"]
                             else self.history.get(identity, {}).get("last_working"))
-            self.history[identity] = {**outcome, "last_working": last_working,
-                                      "anchor": row["anchor"], "label": row["label"]}
+            record = {**outcome, "last_working": last_working}
+            if self.historical_stats:
+                row = self.pool[identity]
+                record.update(anchor=row["anchor"], label=row["label"])
+            self.history[identity] = record
 
     def check_all(self, results):
         identities = list(self.pool)
         def check_lane(slot, work):
             for count, identity in enumerate(work, 1):
                 results[identity] = self.check(self.pool[identity]["name"], slot)
-                if count % 50 == 0:
+                if self.diagnostic_logging and count % 50 == 0:
                     log(f"{slot[0]}: checked {count}/{len(work)}")
         with ThreadPoolExecutor(max_workers=len(self.slots)) as executor:
             for task in as_completed([executor.submit(check_lane, slot, identities[index::len(self.slots)])
@@ -410,7 +427,8 @@ class Optimizer:
                 self.refresh()
             else:
                 self.load_pool()
-            log(f"{run_kind}: {len(self.pool)} unique candidates")
+            if self.diagnostic_logging:
+                log(f"{run_kind}: {len(self.pool)} unique candidates")
             with self.restore_test():
                 if full:
                     self.check_all(results)
@@ -463,7 +481,7 @@ class Optimizer:
                 f"{len(speed_plan)} speed samples, elapsed {int(time.time()) - started}s")
             return True, retained
         finally:
-            if full:
+            if full and self.historical_stats:
                 write_stats(datetime.fromtimestamp(started).astimezone().isoformat(timespec="seconds"),
                             self.specs, self.caches, self.refresh_report, results)
 

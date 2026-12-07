@@ -35,6 +35,20 @@ def server_name(identifier):
 
 
 def atomic_write(path, data):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except (FileNotFoundError, PermissionError):
+        pass
+    except OSError:
+        if not path.is_symlink():
+            raise
+    else:
+        with os.fdopen(fd, "rb") as current:
+            info = os.fstat(current.fileno())
+            if (stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+                    and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size == len(data)
+                    and current.read(len(data) + 1) == data):
+                return
     with tempfile.NamedTemporaryFile(mode="wb", dir=path.parent, delete=False) as target:
         staged = Path(target.name)
         try:

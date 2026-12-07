@@ -9,7 +9,8 @@ CONFIG_FILE = "/opt/etc/vpn-optimizer.conf"
 REQUIRED = ("PROVIDER", "SELECTOR", "TEST_SELECTOR", "RULESET_TAG", "RULESET_PATH",
             "MIHOMO_URL", "MIHOMO_SECRET", "PROXY_URL", "TEST_PROXY_URL")
 OPTIONAL = ("NIGHT_HOUR", "NIGHT_TZ", "TG_BOT_TOKEN", "TG_ALLOWED_IDS",
-            "CATALOG_ENABLED", "CATALOG_ACCESS_TOKEN", "MULTI_PROVIDER")
+            "CATALOG_ENABLED", "CATALOG_ACCESS_TOKEN", "MULTI_PROVIDER",
+            "HISTORICAL_STATS", "DIAGNOSTIC_LOGGING")
 SHELL_KEYS = ("PROXY_URL", "TEST_PROXY_URL", "NIGHT_HOUR", "NIGHT_TZ")
 
 
@@ -64,8 +65,9 @@ def load_config(path=CONFIG_FILE):
         raise ValueError("Mihomo API and both proxies require distinct URLs")
     if entries["SELECTOR"] == entries["TEST_SELECTOR"]:
         raise ValueError("SELECTOR and TEST_SELECTOR must differ")
-    if entries.get("MULTI_PROVIDER", "0") not in ("0", "1"):
-        raise ValueError("MULTI_PROVIDER must be 0 or 1")
+    for key in ("MULTI_PROVIDER", "HISTORICAL_STATS", "DIAGNOSTIC_LOGGING"):
+        if key in entries and entries[key] not in ("0", "1"):
+            raise ValueError(f"{key} must be 0 or 1")
     if not re.fullmatch(r"[^\x00-\x20\x7f]+", entries["MIHOMO_SECRET"]) or not entries["MIHOMO_SECRET"].isascii():
         raise ValueError("Invalid MIHOMO_SECRET format")
     if not re.fullmatch(r"/opt/etc/mihomo/rules/[A-Za-z0-9_-]+\.(yaml|yml|list|txt)", entries["RULESET_PATH"]):

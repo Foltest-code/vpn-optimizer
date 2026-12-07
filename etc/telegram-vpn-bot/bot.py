@@ -21,7 +21,8 @@ CONFIG_FILE = "/opt/etc/vpn-optimizer.conf"
 
 sys.path.insert(0, "/opt/lib/vpn-optimizer")
 from common import load_config
-from mihomo import Mihomo, excluded_names, read_domains, server_id, server_name, update_excluded, write_domains
+from mihomo import (Mihomo, atomic_write, excluded_names, read_domains, server_id, server_name,
+                    update_excluded, write_domains)
 
 try:
     CONFIG = load_config(CONFIG_FILE)
@@ -1138,13 +1139,7 @@ def load_offset():
 
 
 def save_offset(offset):
-    temp = OFFSET_FILE + ".tmp"
-
-    with open(temp, "w", encoding="utf-8") as f:
-        f.write(str(offset) + "\n")
-
-    os.replace(temp, OFFSET_FILE)
-    os.chmod(OFFSET_FILE, 0o600)
+    atomic_write(Path(OFFSET_FILE), f"{offset}\n".encode())
 
 
 def discard_old_updates():

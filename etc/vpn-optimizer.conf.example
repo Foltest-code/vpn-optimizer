@@ -17,3 +17,6 @@ NIGHT_HOUR=03
 NIGHT_TZ=LOCAL
 # Also accepts MSK-3, UTC0 or a fixed POSIX offset such as UTC-3.
 CATALOG_ENABLED=0
+# Defaults are 1 for both options. Set to 0 on a subscription consumer.
+HISTORICAL_STATS=1
+DIAGNOSTIC_LOGGING=1
