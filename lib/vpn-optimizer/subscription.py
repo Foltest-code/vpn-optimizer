@@ -126,15 +126,8 @@ def check_groups(api, names):
         raise GroupError("Mihomo selector verification failed") from None
 
 
-def refresh(config, api, new_url=None):
-    if new_url is not None:
-        try:
-            validate_url(new_url)
-        except ValueError:
-            raise SubscriptionError("new subscription URL is invalid") from None
-
-    expression, old_url, cache = provider_config(config)
-    active_url = old_url if new_url is None else new_url
+def refresh(config, api):
+    _, active_url, cache = provider_config(config)
     apps_script = urlsplit(active_url or "").hostname == "script.google.com"
     xeovo = config["PROVIDER"].lower() == "xeovo" and not apps_script
     for route, proxy in (("vpn", config["PROXY_URL"]), ("direct", None)):
@@ -144,8 +137,6 @@ def refresh(config, api, new_url=None):
             continue
         break
     else:
-        if new_url is not None:
-            raise SubscriptionError("new subscription could not be downloaded or validated")
         try:
             proxies, names = read_nodes(cache.read_bytes())
         except (OSError, ValueError, subprocess.SubprocessError):
@@ -155,15 +146,8 @@ def refresh(config, api, new_url=None):
             check_groups(api, names)
             return route
         with tempfile.TemporaryDirectory(prefix="vpn-subscription.") as directory:
-            payload = validated_payload(proxies, Path(directory) / "provider.yaml", old_url)
+            payload = validated_payload(proxies, Path(directory) / "provider.yaml", active_url)
 
-    updated = None
-    if new_url is not None and new_url != old_url:
-        with tempfile.NamedTemporaryFile(prefix="vpn-subscription-url.") as staged_url:
-            staged_url.write(new_url.encode())
-            staged_url.flush()
-            update = f'{expression}.url = load_str("{staged_url.name}")'
-            updated = run([YQ, update, str(CONFIG)])
     original = cache.read_bytes() if cache.exists() else None
     try:
         selected = [api.current(test=test) for test in (False, True)]
@@ -173,8 +157,6 @@ def refresh(config, api, new_url=None):
     try:
         api.reload_provider()
         check_groups(api, names)
-        if updated is not None:
-            atomic_write(CONFIG, updated)
     except (OSError, RuntimeError, GroupError):
         try:
             if original is None:
@@ -193,8 +175,7 @@ def refresh(config, api, new_url=None):
 def main():
     try:
         config = load_config()
-        new_url = sys.stdin.readline(4098).removesuffix("\n") if sys.argv[1:] == ["--replace"] else None
-        print(refresh(config, Mihomo(config), new_url))
+        print(refresh(config, Mihomo(config)))
     except SubscriptionError as error:
         print(f"SUBSCRIPTION: {error}", file=sys.stderr)
         return 3

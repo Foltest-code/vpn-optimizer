@@ -42,7 +42,7 @@ class InstallTests(baseline.Fixture, unittest.TestCase):
         self.assertEqual(self.cache.read_bytes(),original_cache)
         for service in ('S99vpn-watchdog','S99telegram-vpn-bot'):
             self.assertEqual((self.opt/'etc/init.d'/service).stat().st_mode & 0o777,0o755)
-        for module in ('common.py','mihomo.py','preflight.py'):
+        for module in ('common.py','mihomo.py','preflight.py','versions.py'):
             self.assertTrue((self.opt/'lib/vpn-optimizer'/module).is_file())
         self.assertTrue((self.opt/'lib/vpn-optimizer/subscription.py').is_file())
         for name in ('INSTALL_RU.md','INSTALL_EN.md'):

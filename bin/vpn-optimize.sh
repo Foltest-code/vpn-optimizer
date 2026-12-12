@@ -1,10 +1,13 @@
 #!/bin/sh
 export PATH="${PATH:+$PATH:}/opt/bin:/opt/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
-# VPN Optimizer nightly optimizer v3.0.3
+# VPN Optimizer nightly optimizer
 
 # Настройки роутера хранятся только в локальном конфигурационном файле.
 umask 077
 CONFIG="/opt/etc/vpn-optimizer.conf"
+if [ "${1:-}" = "--version" ]; then
+    PYTHONPATH=/opt/lib/vpn-optimizer exec /opt/bin/python3 -c 'from versions import VERSION; print(VERSION)'
+fi
 if grep -qx 'MULTI_PROVIDER=1' "$CONFIG"; then
     exec /opt/bin/python3 /opt/lib/vpn-optimizer/multi.py optimize "$@"
 fi
@@ -75,9 +78,8 @@ case "$MODE" in
         LABEL="NIGHTLY"
         RUN_KIND="force"
         ;;
-    --set-subscription)
-        LABEL="SET-SUBSCRIPTION"
-        RUN_KIND="subscription"
+    --*)
+        exit 2
         ;;
     *)
         MODE="normal"
@@ -147,7 +149,7 @@ notify_error()
 {
     # Ошибку команды Telegram вернёт сам обработчик команды,
     # поэтому отдельное широковещательное сообщение здесь не отправляем.
-    case "$MODE" in --recheck|--set-subscription) return 0 ;; esac
+    case "$MODE" in --recheck) return 0 ;; esac
     [ -x "$BOT" ] || return 0
 
     if ! "$BOT" --notify-nightly-error "$*" >> "$LOG" 2>&1; then
@@ -585,11 +587,7 @@ if [ "$MODE" = "--recheck" ]; then
 else
     log "$LABEL: starting controlled refresh and benchmark; origin=$ORIGIN; schedule=$NIGHT_HOUR:00 $NIGHT_TZ"
 
-    if [ "$MODE" = "--set-subscription" ]; then
-        REFRESH_STATUS=$(/opt/bin/python3 /opt/lib/vpn-optimizer/subscription.py --replace 2>> "$LOG")
-    else
-        REFRESH_STATUS=$(/opt/bin/python3 /opt/lib/vpn-optimizer/subscription.py 2>> "$LOG")
-    fi
+    REFRESH_STATUS=$(/opt/bin/python3 /opt/lib/vpn-optimizer/subscription.py 2>> "$LOG")
     REFRESH_CODE=$?
     if [ "$REFRESH_CODE" -ne 0 ]; then
         case "$REFRESH_CODE" in

@@ -279,50 +279,112 @@ def provider_override(spec):
     return override
 
 
+class RefreshError(ValueError):
+    """Only fixed messages and numeric diagnostics may leave the refresh path."""
+
+    def __init__(self, stage, reason, *, curl=None, http=None, code=None, profiles=None):
+        self.profiles = profiles
+        codes = [item for item in (f"curl {curl}" if curl is not None else None,
+                                   f"HTTP {http}" if http else None, code) if item]
+        super().__init__(f"{stage}: {reason}" + (" (" + ", ".join(codes) + ")" if codes else ""))
+
+
+CURL_ERRORS = {
+    5: "ошибка DNS прокси", 6: "ошибка DNS", 7: "не удалось установить соединение",
+    18: "неполный ответ", 22: "HTTP-ошибка", 23: "не удалось записать ответ",
+    28: "истекло время ожидания", 35: "ошибка TLS", 47: "превышен лимит редиректов",
+    51: "ошибка проверки сертификата", 52: "пустой ответ сервера",
+    55: "ошибка отправки данных", 56: "ошибка получения данных",
+    58: "ошибка клиентского сертификата", 59: "ошибка настройки шифров TLS",
+    60: "ошибка проверки сертификата", 63: "ответ превышает лимит размера",
+    77: "ошибка чтения корневых сертификатов", 80: "ошибка завершения TLS",
+    83: "ошибка проверки издателя сертификата", 90: "несовпадение ключа сертификата",
+    91: "ошибка проверки статуса сертификата",
+}
+
+
 def download(spec):
     url = source_url(spec["url"])
     relay = urlsplit(url).hostname == RELAY_HOSTS[0]
     with tempfile.TemporaryDirectory(prefix="vpn-source.") as directory:
         response = Path(directory) / "response"
-        for _ in range(4):
-            status = run(["/opt/bin/curl", "-q", "-K", "-", "--globoff", "--noproxy", "*", "--proto", "=https",
-                          "--connect-timeout", "8", "--max-time", "15", "--fail", "--silent",
-                          "--max-filesize", str(MAX_SIZE), "--output", str(response), "--write-out",
-                          "%{http_code}\n%{redirect_url}"], ("url = " + json.dumps(url) + "\n").encode(),
-                         timeout=18)
-            code, _, redirected = status.decode().partition("\n")
-            if code == "200" and response.stat().st_size <= MAX_SIZE:
-                return response.read_bytes()
-            if code not in ("301", "302", "303", "307", "308"):
-                break
-            validate_url(redirected)
+        for hop in range(4):
+            try:
+                result = subprocess.run(
+                    ["/opt/bin/curl", "-q", "-K", "-", "--globoff", "--noproxy", "*",
+                     "--proto", "=https", "--connect-timeout", "8", "--max-time", "15",
+                     "--fail", "--silent", "--max-filesize", str(MAX_SIZE), "--output",
+                     str(response), "--write-out", "%{http_code}\n%{redirect_url}"],
+                    input=("url = " + json.dumps(url) + "\n").encode(),
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=18)
+            except subprocess.TimeoutExpired:
+                raise RefreshError("загрузка", "превышен лимит времени процесса", code="TimeoutExpired") from None
+            except OSError as error:
+                raise RefreshError("загрузка", "не удалось запустить curl", code=type(error).__name__) from None
+            status, _, redirect = result.stdout.partition(b"\n")
+            http = int(status) if re.fullmatch(rb"[1-5][0-9][0-9]", status) else None
+            if result.returncode:
+                raise RefreshError("загрузка", CURL_ERRORS.get(result.returncode, "ошибка передачи"),
+                                   curl=result.returncode, http=http)
+            if http == 200:
+                try:
+                    if response.stat().st_size <= MAX_SIZE:
+                        return response.read_bytes()
+                except OSError as error:
+                    raise RefreshError("загрузка", "не удалось прочитать ответ",
+                                       curl=0, http=http, code=type(error).__name__) from None
+                raise RefreshError("загрузка", "ответ превышает лимит размера", curl=0, http=http)
+            if http not in (301, 302, 303, 307, 308):
+                raise RefreshError("загрузка", "ожидался HTTP 200", curl=0, http=http)
+            if hop == 3:
+                raise RefreshError("редирект", "превышен лимит переходов", curl=0, http=http)
+            try:
+                redirected = redirect.decode("ascii")
+                validate_url(redirected)
+            except ValueError:
+                raise RefreshError("редирект", "некорректный адрес перенаправления", curl=0, http=http) from None
             if relay and urlsplit(redirected).netloc not in RELAY_HOSTS:
-                break
+                raise RefreshError("редирект", "сторонний домен в ответе Google Relay", curl=0, http=http)
             url = redirected
-    raise ValueError("Invalid subscription response")
 
 
 def parse_feed(spec, raw):
     records = []
     if spec["format"] == "yaml":
-        entries = json.loads(run([YQ, "-o=json", ".proxies", "-"], raw))
+        try:
+            entries = json.loads(run([YQ, "-o=json", ".proxies", "-"], raw))
+        except subprocess.CalledProcessError as error:
+            raise RefreshError("разбор", "некорректный YAML", curl=0, http=200,
+                               code=f"yq {error.returncode}") from None
         if not isinstance(entries, list) or not entries:
-            raise ValueError("Expected a nonempty proxy list")
+            raise RefreshError("проверка содержимого", "нет списка профилей", curl=0, http=200, profiles=0)
         if any(not isinstance(node, dict) or not isinstance(node.get("name"), str)
                or not node["name"].strip() for node in entries):
-            raise ValueError("Invalid proxy list")
+            raise RefreshError("проверка содержимого", "некорректный список профилей", curl=0, http=200,
+                               profiles=len(entries))
         if spec.get("xeovo_reality"):
             enable_xeovo_reality(entries)
         for node in entries:
             if node.get("type") not in PROTOCOLS or node.get("dialer-proxy") or node.get("ech-opts"):
                 continue
-            identity, anchor = node_identity(node)
+            try:
+                identity, anchor = node_identity(node)
+            except IO_ERRORS as error:
+                raise RefreshError("проверка содержимого", "некорректные параметры профиля",
+                                   curl=0, http=200, code=type(error).__name__, profiles=len(entries)) from None
             records.append({"id": identity, "anchor": anchor, "label": node["name"],
                             "protocol": node["type"], "node": node})
         if records:
             with tempfile.TemporaryDirectory(prefix="vpn-yaml.") as directory:
                 static = [{**row["node"], "name": row["id"]} for row in unique(records)]
-                validated_payload(static, Path(directory) / "validate.yaml", spec["url"])
+                try:
+                    validated_payload(static, Path(directory) / "validate.yaml", spec["url"])
+                except subprocess.CalledProcessError as error:
+                    raise RefreshError("проверка содержимого", "Mihomo отклонил профили",
+                                       curl=0, http=200, code=f"mihomo {error.returncode}", profiles=len(entries)) from None
+                except IO_ERRORS as error:
+                    raise RefreshError("проверка содержимого", "не удалось проверить профили",
+                                       curl=0, http=200, code=type(error).__name__, profiles=len(entries)) from None
     else:
         encoded = b"".join(raw.split())
         decoded = decode_base64(encoded)
@@ -341,7 +403,7 @@ def parse_feed(spec, raw):
             records.append({"id": identity, "anchor": anchor, "protocol": "vless",
                             "label": unquote(urlsplit(line).fragment), "uri": line})
     if not records or spec["url"].encode() in raw:
-        raise ValueError("Subscription response contains no compatible profiles")
+        raise RefreshError("проверка содержимого", "нет допустимых профилей", curl=0, http=200, profiles=len(entries))
     return {"records": records, "total": len(entries), "incompatible": len(entries) - len(records),
             "raw": base64.b64encode(raw).decode()}
 

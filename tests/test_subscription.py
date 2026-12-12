@@ -42,7 +42,6 @@ class SubscriptionTests(baseline.Fixture, unittest.TestCase):
         self.api.selector.return_value = {'all': ['a'], 'now': 'a'}
         self.api.current.return_value = 'na'
         self.old_url = 'https://example.invalid/clash?token=old'
-        self.new_url = 'https://example.invalid/clash?token=new'
         self.config = {'PROVIDER': 'xeovo', 'PROXY_URL': 'http://127.0.0.1:11000'}
         self.layout = patch.object(self.module, 'provider_config', return_value=('provider', self.old_url, self.provider_file))
         self.layout.start()
@@ -121,31 +120,18 @@ class SubscriptionTests(baseline.Fixture, unittest.TestCase):
             self.api.reload_provider.assert_called_once()
             self.assertEqual(self.provider_file.read_bytes(), saved)
 
-    def test_rejected_links_preserve_files_and_selector(self):
-        with patch.object(self.module, 'download', side_effect=ValueError) as download:
-            with self.assertRaises(self.module.SubscriptionError):
-                self.module.refresh(self.config, self.api, 'http://example.invalid/secret')
-            download.assert_not_called()
-            with self.assertRaises(self.module.SubscriptionError):
-                self.module.refresh(self.config, self.api, self.new_url)
-            self.assertEqual(download.call_count, 2)
-        self.api.reload_provider.assert_not_called()
-        self.assertEqual(self.provider_file.read_bytes(), b'original provider')
-        self.assertEqual(self.module.CONFIG.read_bytes(), b'original configuration')
-
-    def test_replacement_commits_only_after_mihomo_accepts_it(self):
-        with patch.object(self.module, 'download', return_value=(b'new provider', {'a'})), \
-                patch.object(self.module, 'run', return_value=b'updated configuration'):
+    def test_failed_apply_restores_previous_provider_and_selection(self):
+        with patch.object(self.module, 'download', return_value=(b'new provider', {'a'})):
             self.api.selector.return_value = {'all': ['wrong'], 'now': 'wrong'}
             with self.assertRaises(self.module.GroupError):
-                self.module.refresh(self.config, self.api, self.new_url)
+                self.module.refresh(self.config, self.api)
             self.assertEqual(self.provider_file.read_bytes(), b'original provider')
             self.assertEqual(self.module.CONFIG.read_bytes(), b'original configuration')
             self.assertEqual(self.api.select.call_args_list, [call('na', test=False), call('na', test=True)])
             self.api.selector.return_value = {'all': ['a'], 'now': 'a'}
-            self.assertEqual(self.module.refresh(self.config, self.api, self.new_url), 'vpn')
+            self.assertEqual(self.module.refresh(self.config, self.api), 'vpn')
         self.assertEqual(self.provider_file.read_bytes(), b'new provider')
-        self.assertEqual(self.module.CONFIG.read_bytes(), b'updated configuration')
+        self.assertEqual(self.module.CONFIG.read_bytes(), b'original configuration')
 
     def test_cached_night_catalog_requires_fresh_results(self):
         catalog = load_module('catalog-update.py')

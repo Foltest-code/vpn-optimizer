@@ -18,9 +18,11 @@ from urllib.parse import urlsplit
 
 from common import load_config
 from mihomo import Mihomo, atomic_write, excluded_names, server_id, server_name
-from providers import (STATE, SOURCE_DIR, IO_ERRORS, MLKEM_SUFFIX, cache_path, download, inventory,
+from providers import (STATE, SOURCE_DIR, IO_ERRORS, MLKEM_SUFFIX, RefreshError, cache_path,
+                       download, inventory,
                        load_json, local_name, parse_feed, provider_tag, render, runtime_path,
-                       save_json, source_url, sources, unique, uri_frame)
+                       save_json, sources, unique, uri_frame)
+from versions import VERSION, check_versions
 
 TRACE = "https://chatgpt.com/cdn-cgi/trace"
 SPEED = "https://speed.cloudflare.com/__down?bytes=5242880"
@@ -68,17 +70,35 @@ def log(message):
         print(f"{datetime.now().astimezone().isoformat(timespec='seconds')} MULTI: {message}", file=stream)
 
 
-def notify(*arguments, retained=False):
+def notify(*arguments, retained=False, details=''):
     if not os.access(BOT, os.X_OK):
         return
     try:
         result = subprocess.run([str(BOT), *arguments],
-                                env={**os.environ, "VPN_OPTIMIZER_CATALOG_RETAINED": str(int(retained))},
+                                env={**os.environ, "VPN_OPTIMIZER_CATALOG_RETAINED": str(int(retained)),
+                                     "VPN_OPTIMIZER_NIGHT_DETAILS": details},
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=95)
         if result.returncode:
             log("Telegram notification failed")
     except (OSError, subprocess.TimeoutExpired):
         log("Telegram notification failed")
+
+
+def cache_status(last_success, attempt, cached):
+    if last_success:
+        last_time = datetime.fromtimestamp(last_success).astimezone().isoformat(sep=" ", timespec="seconds")
+    else:
+        last_time = "неизвестно"
+    if not cached:
+        age = "отсутствует"
+    elif not last_success or last_success > attempt:
+        age = "неизвестен"
+    else:
+        minutes = (attempt - last_success) // 60
+        days, minutes = divmod(minutes, 24 * 60)
+        hours, minutes = divmod(minutes, 60)
+        age = f"{days} д {hours} ч {minutes} мин" if days else f"{hours} ч {minutes} мин"
+    return f"Последнее успешное обновление: {last_time}. Возраст кеша: {age}."
 
 
 def test_slots(config):
@@ -226,84 +246,125 @@ class Optimizer:
         self.members = load_json(MEMBERS, {})
         self.pool = {}
         self.refresh_report = {}
+        self.refresh_details = {}
 
     def save(self):
         save_json(HISTORY, self.state)
 
-    def applied_names(self, spec, data, active):
+    def apply_feed(self, spec, fresh, active, retained):
+        key = spec["id"]
+        records = {row["id"]: row for row in unique(fresh["records"])}
+        pinned_path = SOURCE_DIR / (key + ".retained.json")
+        pinned = load_json(pinned_path, {})
+        previous = {row["id"]: row for row in self.caches[key].get("records", [])}
+        pinned = {identity: row for identity, row in {**pinned, **previous}.items()
+                  if identity not in records and local_name(spec, identity) in retained}
+        data = render(spec, [*records.values(), *pinned.values()])
+        # Persist the selected definitions before reloading the provider.
+        if pinned or (self.historical_stats and pinned_path.exists()):
+            save_json(pinned_path, pinned)
         path = runtime_path(spec)
-        previous = path.read_bytes() if path.exists() else None
-        if data == previous:
-            return
+        previous_data = path.read_bytes() if path.exists() else None
+        changed = data != previous_data
         tag = provider_tag(spec)
+        written = False
         try:
-            atomic_write(path, data)
-            self.api.reload_provider(tag)
-            expected = set(rendered_names(spec, data))
-            if set(self.api.provider(tag)) != expected or self.api.current() != active:
-                raise RuntimeError("Unexpected provider membership or active selector")
-        except IO_ERRORS:
-            if previous is None:
-                path.unlink(missing_ok=True)
-            else:
-                atomic_write(path, previous)
+            if changed:
+                atomic_write(path, data)
+                written = True
                 self.api.reload_provider(tag)
-            if self.api.current() != active:
-                self.api.select(active)
+                if set(self.api.provider(tag)) != set(rendered_names(spec, data)) or self.api.current() != active:
+                    raise RuntimeError("Unexpected provider membership or active selector")
+            if fresh != self.caches[key]:
+                save_json(cache_path(spec), fresh)
+        except IO_ERRORS:
+            if written:
+                if previous_data is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    atomic_write(path, previous_data)
+                    self.api.reload_provider(tag)
+                if self.api.current() != active:
+                    self.api.select(active)
             raise
+        if not self.historical_stats and not pinned:
+            try:
+                pinned_path.unlink(missing_ok=True)
+            except OSError:
+                log(f"{key}: не удалось удалить устаревшие сохранённые определения")
 
-    def refresh(self, *, replace=None):
+    def refresh(self, *, manual=False):
         known = inventory(self.specs, self.caches)
         labels = {(row["source"], row["label"]) for rows in known.values() for row in rows}
         anchors = {row["anchor"] for rows in known.values() for row in rows}
-        active = self.api.current()
-        retained = {server_name(active), *self.reserves}
+        try:
+            active = self.api.current()
+            retained = {server_name(active), *self.reserves}
+            active_error = None
+        except IO_ERRORS as error:
+            active_error = type(error).__name__
         SOURCE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        started = int(time.time())
+        previous_times = self.state.get("source_refresh", {})
+        times = self.state["source_refresh"] = {}
         # Downloads are independent; only the main thread touches the live providers.
         with ThreadPoolExecutor(max_workers=min(3, len(self.specs))) as executor:
-            tasks = {spec["id"]: executor.submit(fetch_feed, spec) for spec in self.specs
-                     if replace is None or spec["id"] == replace}
+            tasks = {spec["id"]: executor.submit(fetch_feed, spec) for spec in self.specs}
             for spec in self.specs:
                 key = spec["id"]
-                if key not in tasks:
-                    self.refresh_report[key] = ("skipped", "cached" if self.caches[key] else "missing")
-                    continue
+                entry = times[key] = {"last_attempt": started}
+                last_success = previous_times.get(key, {}).get("last_success")
+                if last_success is not None:
+                    entry["last_success"] = last_success
+                count = None
+                stage = "загрузка"
                 try:
                     fresh = tasks[key].result()
+                    count = fresh["total"]
+                    stage = "применение"
+                    if active_error:
+                        raise RefreshError(stage, "не удалось определить активный сервер",
+                                           curl=0, http=200, code=active_error)
                     if not self.historical_stats:
                         fresh.pop("raw", None)
-                    records = {row["id"]: row for row in unique(fresh["records"])}
-                    pinned_path = SOURCE_DIR / (key + ".retained.json")
-                    pinned = load_json(pinned_path, {})
-                    previous = {row["id"]: row for row in self.caches[key].get("records", [])}
-                    pinned = {identity: row for identity, row in {**pinned, **previous}.items()
-                              if identity not in records and local_name(spec, identity) in retained}
-                    data = render(spec, [*records.values(), *pinned.values()])
-                    # Persist pinned definitions before changing the runtime file. They are pruned
-                    # only after a different working selector has taken over.
-                    if pinned or (self.historical_stats and pinned_path.exists()):
-                        save_json(pinned_path, pinned)
-                    self.applied_names(spec, data, active)
-                    if not self.historical_stats and not pinned:
-                        pinned_path.unlink(missing_ok=True)
-                    if fresh != self.caches[key]:
-                        save_json(cache_path(spec), fresh)
+                    self.apply_feed(spec, fresh, active, retained)
                 except IO_ERRORS as error:
-                    self.refresh_report[key] = ("error", "cached" if self.caches[key] else "missing")
-                    log(f"{key}: refresh failed ({type(error).__name__}); {self.refresh_report[key][1]}")
+                    cached = bool(self.caches[key])
+                    origin = "cached" if cached else "missing"
+                    self.refresh_report[key] = ("error", origin)
+                    if not isinstance(error, RefreshError):
+                        reason = ("не удалось сохранить или применить профили Mihomo"
+                                  if stage == "применение" else "не удалось получить ответ")
+                        api_code = re.fullmatch(r"Mihomo (?:GET|PUT) returned HTTP ([1-5][0-9][0-9])", str(error))
+                        code = f"Mihomo HTTP {api_code[1]}" if api_code else type(error).__name__
+                        error = RefreshError(stage, reason, curl=0 if count is not None else None,
+                                             http=200 if count is not None else None, code=code)
+                    if count is None:
+                        count = error.profiles
+                    profiles = count if count is not None else "—"
+                    self.refresh_details[key] = (f"{key} — ошибка, получено профилей: {profiles}\n"
+                                                 f"{error}. {cache_status(last_success, started, cached)}")
+                    log(f"{key}: {error}; {origin}; {cache_status(last_success, started, cached)}")
                 else:
                     self.caches[key] = fresh
+                    entry["last_success"] = int(time.time())
                     self.refresh_report[key] = ("ok", "fresh")
-        if replace is None:
+                    self.refresh_details[key] = f"{key} — обновлён, получено профилей: {count}"
+        profiles = inventory(self.specs, self.caches)
+        if not manual:
             self.state["last_refresh"] = int(time.time())
-        self.load_pool()
+            try:
+                self.load_pool()
+            except IO_ERRORS:
+                self.save()
+                raise
         pending = self.state.setdefault("pending", {})
-        for identity, records in inventory(self.specs, self.caches).items():
+        for identity, records in profiles.items():
             if identity not in known:
                 changed = any((row["source"], row["label"]) in labels or row["anchor"] in anchors
                               for row in records)
                 pending[identity] = 1 if changed else 0
-        for identity in pending.keys() - self.pool.keys():
+        for identity in pending.keys() - (profiles if manual else self.pool).keys():
             pending.pop(identity)
         self.save()
 
@@ -495,7 +556,7 @@ class Optimizer:
             rows.append(f"{server_id(self.pool[identity]['name'])}\t{item['delay']}\t"
                         f"{item['speed'] or 0:.3f}\t{cls}\t{item['at']}\t{int(identity == selected)}\n")
         atomic_write(STATE / "speed-cache.tsv", "".join(rows).encode())
-        values = {"version": "3.1.1", "run_kind": kind, "date": date, "epoch": int(time.time()),
+        values = {"version": VERSION, "run_kind": kind, "date": date, "epoch": int(time.time()),
                   "started_epoch": started, "finished_local": datetime.now().astimezone().isoformat(timespec="seconds"),
                   "refresh": ", ".join(f"{key}: {status}/{origin}"
                                        for key, (status, origin) in self.refresh_report.items()) or "skipped",
@@ -692,7 +753,19 @@ class Optimizer:
 
 
 def fetch_feed(spec):
-    return parse_feed(spec, download(spec))
+    raw = download(spec)
+    if raw.strip() == b"Access denied":
+        raise RefreshError("проверка содержимого", "Relay отказал в доступе", curl=0, http=200, profiles=0)
+    if raw.strip() == b"Subscription unavailable":
+        raise RefreshError("проверка содержимого", "Relay сообщил о недоступности подписки",
+                           curl=0, http=200, profiles=0)
+    try:
+        return parse_feed(spec, raw)
+    except RefreshError:
+        raise
+    except IO_ERRORS as error:
+        raise RefreshError("разбор", "не удалось прочитать профили", curl=0, http=200,
+                           code=type(error).__name__) from None
 
 
 def rendered_names(spec, data):
@@ -730,63 +803,69 @@ def due_nightly(config, now, date, hour, zone):
 def main(arguments):
     command, *args = arguments
     mode = args[0] if args else "normal"
-    if command not in ("optimize", "watchdog") or mode not in {
-        "optimize": ("normal", "--force", "--recheck", "--set-subscription"),
+    if (command not in ("optimize", "watchdog") or len(args) > 1 or mode not in {
+        "optimize": ("normal", "--force", "--recheck", "--refresh"),
         "watchdog": ("normal", "--reselect", "--speed-current", "--switch-cached", "--deep-check"),
-    }[command]:
+    }[command]):
         return 2
     config = load_config()
     now = int(time.time())
     date, hour, zone = date_context(config)
     if command == "optimize" and mode == "normal" and not due_nightly(config, now, date, hour, zone):
         return 0
+    check_updates = False
+    failure = None
     with ExitStack() as stack:
-        wait = 0 if mode == "normal" else 60
+        wait = 0 if mode in ("normal", "--refresh") else 60
         if command == "optimize":
             stack.enter_context(lock(LOCKS[0]))
         stack.enter_context(lock(LOCKS[1], wait))
         optimizer = Optimizer(config, sources())
         if command == "watchdog":
             return optimizer.watchdog(mode)
-        if mode == "--set-subscription":
-            if len(args) != 2:
-                return 3
-            return replace_source(optimizer, args[1], sys.stdin.readline(4098).removesuffix("\n"))
+        if mode == "--refresh":
+            optimizer.refresh(manual=True)
+            print("\n".join(optimizer.refresh_details.values()))
+            return int(any(status == "error" for status, _ in optimizer.refresh_report.values()))
         if mode == "normal":
             if not due_nightly(config, now, date, hour, zone):
                 return 0
             if now - optimizer.state.get("nightly_attempt", 0) < 600:
                 return 0
             optimizer.state["nightly_attempt"] = now
+            check_updates = optimizer.state.get("version_check_date") != date
+            if check_updates:
+                optimizer.state["version_check_date"] = date
             optimizer.save()
-        ok, retained = optimizer.optimize(mode, now, date)
-        if ok and mode in ("normal", "--force"):
-            atomic_write(STATE / "nightly-last-date", f"{date} {int(time.time())} {zone}\n".encode())
+        try:
+            ok, retained = optimizer.optimize(mode, now, date)
+            if ok and mode in ("normal", "--force"):
+                atomic_write(STATE / "nightly-last-date", f"{date} {int(time.time())} {zone}\n".encode())
+        except IO_ERRORS as error:
+            log(f"optimization failed ({type(error).__name__})")
+            ok = False
+            failure = "Ошибка цикла оптимизации. Подробности в локальном журнале."
+
     if mode != "--recheck":
+        details = []
+        errors = [optimizer.refresh_details[key] for key, (status, _) in optimizer.refresh_report.items()
+                  if status == "error"]
+        if errors:
+            used_cache = any(origin == "cached" for _, origin in optimizer.refresh_report.values())
+            heading = ("Ошибки обновления источников. Использован кеш."
+                       if ok and used_cache else "Ошибки обновления источников.")
+            details.append(heading + "\n" + "\n".join(errors))
+        if check_updates:
+            versions = check_versions()
+            if versions:
+                details.append("Стабильные версии компонентов\n" + versions)
         if ok:
-            notify("--notify-nightly", retained=retained)
+            notify("--notify-nightly", retained=retained, details="\n\n".join(details))
         else:
-            notify("--notify-nightly-error", "Нет рабочих серверов. Рабочая конфигурация и подписка Home сохранены.")
+            notify("--notify-nightly-error",
+                   failure or "Нет рабочих серверов. Рабочая конфигурация и подписка Home сохранены.",
+                   details="\n\n".join(details))
     return 0 if ok else 1
-
-
-def replace_source(optimizer, key, url):
-    from providers import MANIFEST
-
-    try:
-        spec = next(spec for spec in optimizer.specs if spec["id"] == key)
-        url = source_url(url)
-    except (StopIteration, ValueError):
-        return 3
-    original = spec["url"]
-    spec["url"] = url
-    optimizer.refresh(replace=key)
-    if optimizer.refresh_report[key][0] != "ok":
-        spec["url"] = original
-        return 3
-    save_json(MANIFEST, optimizer.specs)
-    optimizer.save()
-    return 0
 
 
 def stop(*_):

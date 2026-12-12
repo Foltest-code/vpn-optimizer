@@ -1,4 +1,12 @@
-# Install VPN Optimizer 3.1.1
+# Install VPN Optimizer 3.1.2
+
+## Upgrade to 3.1.2
+
+On an existing 3.1 or 3.1.1 router with `MULTI_PROVIDER=1`, back up the files being replaced. Copy `bin/vpn-optimize.sh` to `/opt/bin/`, `etc/telegram-vpn-bot/bot.py` to `/opt/etc/telegram-vpn-bot/`, and the changed modules from `lib/vpn-optimizer/` plus `tools/preflight.py` to `/opt/lib/vpn-optimizer/`. Keep the script and bot executable. Restart the Telegram bot service. The watchdog uses the updated code on its next check.
+
+Keep the local configuration, source manifest, schedule, state, and log paths. Home uses history and diagnostic logging. Michura uses `HISTORICAL_STATS=0` and `DIAGNOSTIC_LOGGING=0`, keeps logs in RAM, and has publishing disabled. Let the nightly optimization run on schedule.
+
+Verify `/opt/bin/vpn-optimize.sh --version` and Telegram `/refresh`. Run `/opt/bin/python3 /opt/lib/vpn-optimizer/versions.py` to check component releases separately.
 
 ## Home multi-provider migration in 3.1
 
@@ -35,7 +43,5 @@ Upgrade between scheduled runs. Stop the watchdog and Telegram services, apply t
 For an existing 3.0.1 installation, keep its file-backed Mihomo provider and back up the installed Optimizer files and provider cache. The Xeovo refresh adds `reality-opts.support-x25519mlkem768: true` to VLESS + REALITY profiles before validation when the provider omits the setting. The first offline refresh also processes an older cache before applying it.
 
 To upgrade from 3.0.2, back up `vpn-optimize.sh`, `catalog-update.py`, and the published `catalog.json`. After installing 3.0.3, run `/opt/bin/python3 /opt/lib/vpn-optimizer/catalog-update.py publish-latest` to publish the latest confirmed full benchmark. Scheduled publishing still runs after a successful nightly optimization. TCP REALITY links carry the measured Mihomo profile's connection fields. Xray negotiates the hybrid key exchange itself. A catalog build failure preserves the existing publication and appears in the nightly report.
-
-In an authorized private Telegram chat, `/getsubscription` returns the full source URL from the Mihomo configuration in a copyable block. `/setsubscription <URL>` accepts an HTTPS Clash URL, checks the response before applying it, and runs a complete optimization. For Xeovo, copy the link for Clash Verge Rev (Windows) or Clash Meta (Android) from your Xeovo account. The bot uses the existing optimizer and watchdog locks and keeps the previous link and provider if validation or application fails.
 
 To disable Optimizer, stop its services and remove its own crontab entry. To roll back the Mihomo settings, restore and apply the previously verified config.

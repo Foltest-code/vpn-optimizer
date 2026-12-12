@@ -2,6 +2,7 @@ import base64
 from collections import Counter
 import importlib.util
 import json
+import subprocess
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -13,6 +14,7 @@ LIB = Path(__file__).resolve().parents[1] / "lib/vpn-optimizer"
 sys.path.insert(0, str(LIB))
 import multi
 import providers
+import versions
 
 catalog_spec = importlib.util.spec_from_file_location("catalog_multi", LIB / "catalog-update.py")
 catalog = importlib.util.module_from_spec(catalog_spec)
@@ -89,8 +91,9 @@ class MultiTests(unittest.TestCase):
                         "https://script.google.com/other", "https://script.googleusercontent.com/key"):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 providers.source_url(invalid)
-        with patch.object(providers, "run", return_value=b"302\nhttps://elsewhere.example/feed") as run:
-            with self.assertRaises(ValueError):
+        response = subprocess.CompletedProcess([], 0, stdout=b"302\nhttps://elsewhere.example/feed")
+        with patch.object(providers.subprocess, "run", return_value=response) as run:
+            with self.assertRaisesRegex(providers.RefreshError, "редирект.*HTTP 302"):
                 providers.download(SPEC)
             self.assertEqual(run.call_count, 1)
             self.assertIn("--noproxy", run.call_args.args[0])
@@ -178,19 +181,119 @@ class MultiTests(unittest.TestCase):
         optimizer.api.current.return_value = multi.server_id(prior)
         optimizer.api.provider.return_value = {prior: "Vless", newer: "Vless"}
         optimizer.save = Mock()
-        optimizer.load_pool = Mock(side_effect=lambda: optimizer.pool.update(
-            {new["records"][0]["id"]: None}))
+        optimizer.load_pool = Mock()
+        optimizer.state.update(last_refresh=600, nightly_attempt=700, last_search=800,
+                               source_refresh={"other": {"last_success": 400}})
+        optimizer.reserves.append(providers.local_name(other, old["records"][0]["id"]))
+        saved_reserves = list(optimizer.reserves)
         def fetch(spec):
             if spec["id"] == other["id"]:
-                raise ValueError("invalid")
+                raise providers.RefreshError("загрузка", "ошибка DNS", curl=6)
             return new
-        with patch.object(multi, "fetch_feed", side_effect=fetch):
-            optimizer.refresh()
+        with patch.object(multi, "fetch_feed", side_effect=fetch), patch.object(multi.time, "time", return_value=1000):
+            optimizer.refresh(manual=True)
         data = providers.runtime_path(SPEC).read_bytes()
         self.assertEqual(set(multi.rendered_names(SPEC, data)), {prior, newer})
         self.assertEqual(optimizer.caches["other"], old)
         self.assertEqual(optimizer.refresh_report["other"], ("error", "cached"))
         optimizer.api.select.assert_not_called()
+        optimizer.load_pool.assert_not_called()
+        self.assertEqual(optimizer.reserves, saved_reserves)
+        self.assertEqual([optimizer.state[field] for field in ("last_refresh", "nightly_attempt", "last_search")],
+                         [600, 700, 800])
+        self.assertEqual(optimizer.state["pending"], {new["records"][0]["id"]: 1})
+        self.assertEqual(optimizer.state["source_refresh"]["other"], {"last_attempt": 1000, "last_success": 400})
+        self.assertIn("curl 6", optimizer.refresh_details["other"])
+        self.assertIn("10 мин", optimizer.refresh_details["other"])
+
+    def test_refresh_single_source_without_history_keeps_identical_cache(self):
+        spec = {**SPEC, "format": "base64-uri", "url": "https://home.example/feed/private"}
+        fresh = providers.parse_feed(spec, base64.b64encode((REALITY + "#Current").encode()))
+        config = {"PROVIDER": "legacy", "TEST_PROXY_URL": "http://127.0.0.1:17891", "TEST_SELECTOR": "TEST",
+                  "HISTORICAL_STATS": "0", "DIAGNOSTIC_LOGGING": "0"}
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.object(providers, "SOURCE_DIR", root), patch.object(providers, "RUNTIME", root), \
+                    patch.object(multi, "SOURCE_DIR", root), patch.object(multi, "MEMBERS", root / "members"), \
+                    patch.object(multi, "HISTORY", root / "history"), patch.object(multi, "log") as log, \
+                    patch.object(multi, "fetch_feed", side_effect=lambda spec: dict(fresh)) as fetch:
+                optimizer = multi.Optimizer(config, [spec])
+                active = providers.local_name(spec, fresh["records"][0]["id"])
+                optimizer.api = Mock()
+                optimizer.api.current.return_value = multi.server_id(active)
+                optimizer.api.provider.return_value = {active: "Vless"}
+                optimizer.refresh(manual=True)
+                cached = providers.cache_path(spec)
+                original = cached.stat()
+                optimizer.refresh(manual=True)
+                self.assertEqual(cached.stat().st_ino, original.st_ino)
+                self.assertEqual(cached.stat().st_mtime_ns, original.st_mtime_ns)
+                self.assertNotIn("raw", providers.load_json(cached, {}))
+                self.assertIn("получено профилей: 1", optimizer.refresh_details[spec["id"]])
+                fetch.side_effect = ValueError(spec["url"])
+                optimizer.refresh(manual=True)
+                self.assertIn("ValueError", optimizer.refresh_details[spec["id"]])
+                self.assertNotIn("private", optimizer.refresh_details[spec["id"]])
+                self.assertNotIn("private", str(log.call_args))
+                self.assertEqual(optimizer.api.reload_provider.call_count, 1)
+                self.assertFalse((root / "provider-stats.csv").exists())
+
+    def test_curl_and_content_diagnostics_use_fixed_reasons(self):
+        for curl_code, metadata, marker in ((6, b"000", "DNS"), (7, b"000", "соединение"),
+                                            (22, b"503", "HTTP 503"), (28, b"000", "ожидания"),
+                                            (35, b"000", "TLS"), (60, b"000", "сертификата")):
+            response = subprocess.CompletedProcess([], curl_code, stdout=metadata + b"\n", stderr=SPEC["url"])
+            with patch.object(providers.subprocess, "run", return_value=response):
+                with self.assertRaises(providers.RefreshError) as failed:
+                    multi.fetch_feed(SPEC)
+                self.assertIn(marker, str(failed.exception))
+                self.assertIn(f"curl {curl_code}", str(failed.exception))
+                self.assertNotIn(SPEC["url"], str(failed.exception))
+        for response, marker in ((b"Subscription unavailable", "Relay"),
+                                 (b"secret!", "разбор"), (b"d29yZA==", "нет допустимых профилей")):
+            with patch.object(multi, "download", return_value=response):
+                with self.assertRaisesRegex(providers.RefreshError, marker + ".*HTTP 200") as failed:
+                    multi.fetch_feed(SPEC)
+                self.assertNotIn("secret!", str(failed.exception))
+
+    def test_versions_check_installed_binaries_and_only_stable_versions(self):
+        self.assertGreater(versions.version_tuple("2.10"), versions.version_tuple("2.9"))
+        self.assertEqual(versions.version_tuple("2.1"), versions.version_tuple("2.1.0"))
+        with patch.object(versions, "run", side_effect=[
+            b"\x1b[93mXKeen 2.1 Stable\x1b[0m",
+            b'{"draft":false,"prerelease":false,"tag_name":"2.10"}',
+            b"Mihomo Meta v1.19.34 linux arm64",
+            b'{"draft":false,"prerelease":true,"tag_name":"v1.20.0"}',
+        ]) as run:
+            self.assertEqual(versions.check_versions().splitlines(),
+                             ["XKeen 2.1 → 2.10", "Mihomo 1.19.34 — не удалось проверить стабильный релиз"])
+        self.assertEqual(run.call_count, 4)
+        self.assertTrue(all(call.args[0][-1].endswith("/releases/latest")
+                            for call in run.call_args_list[1::2]))
+
+    def test_nightly_notifications_distinguish_cached_success_from_optimization_error(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.object(multi, "LOCKS", (root / "opt.lock", root / "watchdog.lock")), \
+                    patch.object(multi, "STATE", root), patch.object(multi, "sources", return_value=[SPEC]), \
+                    patch.object(multi, "load_config", return_value={"NIGHT_HOUR": "03"}), \
+                    patch.object(multi, "date_context", return_value=("2026-12-12", "03", "MSK-3")), \
+                    patch.object(multi, "Optimizer") as factory, patch.object(multi, "notify") as notify, \
+                    patch.object(multi, "check_versions", return_value="XKeen — проверка недоступна") as check:
+                optimizer = factory.return_value
+                optimizer.state = {}
+                optimizer.refresh_report = {"expanded": ("error", "cached")}
+                optimizer.refresh_details = {"expanded": "expanded — curl 6"}
+                optimizer.optimize.side_effect = [(False, False), (True, False)]
+                with patch.object(multi.time, "time", return_value=4000):
+                    self.assertEqual(multi.main(["optimize"]), 1)
+                self.assertEqual(notify.call_args.args[0], "--notify-nightly-error")
+                self.assertIn("XKeen — проверка недоступна", notify.call_args.kwargs["details"])
+                with patch.object(multi.time, "time", return_value=5000):
+                    self.assertEqual(multi.main(["optimize"]), 0)
+                self.assertEqual(notify.call_args.args[0], "--notify-nightly")
+                self.assertIn("Использован кеш", notify.call_args.kwargs["details"])
+                check.assert_called_once()
 
     def test_catalog_keeps_original_xhttp_and_can_export_trojan(self):
         uri = REALITY + "&type=xhttp&path=%2Fa&mode=packet-up#name"

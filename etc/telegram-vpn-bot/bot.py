@@ -1,5 +1,5 @@
 #!/opt/bin/python3
-# VPN Optimizer Telegram bot v3.0.2
+# VPN Optimizer Telegram bot
 
 import html
 import json
@@ -35,9 +35,6 @@ MULTI = CONFIG.get("MULTI_PROVIDER") == "1"
 TG_PROXY = CONFIG["PROXY_URL"]
 WATCHDOG_SCRIPT = "/opt/bin/vpn-watchdog.sh"
 OPTIMIZER_SCRIPT = "/opt/bin/vpn-optimize.sh"
-XEOVO_SUBSCRIPTION_HINT = (
-    "Для Xeovo выбери в личном кабинете ссылку для Clash Verge Rev (Windows) или Clash Meta (Android)."
-)
 
 SPEED_DIR = "/opt/var/lib/vpn-optimizer"
 SPEED_CACHE = SPEED_DIR + "/speed-cache.tsv"
@@ -287,61 +284,18 @@ def run_speed_recheck():
     return result.returncode, output
 
 
-def get_subscription(chat_id, source=""):
-    if MULTI:
-        from providers import sources
-
-        entries = sources()
-        for spec in entries:
-            if spec["id"] == source:
-                send_message(chat_id, f"<pre>{html.escape(spec['url'])}</pre>",
-                             parse_mode="HTML", disable_preview=True)
-                return
-        send_message(chat_id, "Источники: " + ", ".join(spec["id"] for spec in entries)
-                     + ". Для ссылки: /getsubscription <источник>")
-        return
-
-    from subscription import ApplyError, provider_config, validate_url
-
+def refresh_subscriptions(chat_id):
+    message = "Не удалось выполнить обновление. Проверьте конфигурацию и журнал VPN Optimizer."
     try:
-        _, url, _ = provider_config(CONFIG)
-        validate_url(url)
-    except (ApplyError, OSError, ValueError, subprocess.SubprocessError):
-        send_message(chat_id, "Не удалось прочитать URL исходной подписки из конфигурации Mihomo.")
-        return
-
-    send_message(chat_id, f"<pre>{html.escape(url)}</pre>", parse_mode="HTML", disable_preview=True)
-
-
-def set_subscription(chat_id, url, source=None):
-    if MULTI:
-        result = subprocess.run([OPTIMIZER_SCRIPT, "--set-subscription", source], input=(url + "\n").encode(),
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        reply = {
-            0: "Источник обновлён. Работающий сервер сохранён.",
-            2: "VPN Optimizer занят. Повтори команду после завершения проверки.",
-            3: "Источник или подписка Google Relay не прошли проверку.",
-        }
-        send_message(chat_id, reply.get(result.returncode, "Ошибка обновления источника. Проверь журнал."))
-        return
-    try:
-        result = subprocess.run(
-            [OPTIMIZER_SCRIPT, "--set-subscription"], input=(url + "\n").encode(),
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        messages = {
-            0: "Подписка заменена. Полная оптимизация завершена.",
-            1: "Полная оптимизация завершилась с ошибкой. Проверь журнал VPN Optimizer.",
-            2: "VPN Optimizer занят. Повтори команду после завершения проверки.",
-            3: "Некорректная или недоступная Clash-подписка. Прежняя подписка сохранена.\n"
-               + XEOVO_SUBSCRIPTION_HINT,
-            4: "Не удалось проверить группу XEOVO или TEST. Прежняя подписка сохранена.",
-            5: "Не удалось применить подписку в Mihomo. Прежняя подписка сохранена.",
-            6: "Ошибка восстановления провайдера Mihomo. Проверь журнал VPN Optimizer.",
-        }
-        send_message(chat_id, messages.get(result.returncode, messages[1]))
-    except (OSError, RuntimeError) as error:
-        print(f"SET-SUBSCRIPTION ERROR ({type(error).__name__})", flush=True)
+        result = subprocess.run([OPTIMIZER_SCRIPT, "--refresh"], stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, text=True)
+        if result.returncode == 2:
+            message = "VPN Optimizer занят другой проверкой или обновлением. Повторите /refresh после завершения."
+        elif result.returncode in (0, 1) and result.stdout.strip():
+            message = "VPN Optimizer — обновление источников\n" + result.stdout.strip()
+    except OSError:
+        pass
+    send_message(chat_id, message)
 
 
 def run_switch_cached():
@@ -596,7 +550,7 @@ def speedcache_report_html(title="VPN Optimizer — speed-cache"):
         "skipped": "без обновления (recheck)" if run_kind == "recheck" else "неизвестно",
     }.get(refresh, "неизвестно")
 
-    if MULTI and meta.get("version") in ("3.1", "3.1.1"):
+    if MULTI and meta.get("version") in ("3.1", "3.1.1", "3.1.2"):
         refresh_text = refresh
     routing_text = "без изменений" if meta.get("routing") == "unchanged" else "—"
 
@@ -617,7 +571,7 @@ def speedcache_report_html(title="VPN Optimizer — speed-cache"):
         "* выбранный сервер",
     ]
 
-    if MULTI and meta.get("version") in ("3.1", "3.1.1"):
+    if MULTI and meta.get("version") in ("3.1", "3.1.1", "3.1.2"):
         summary.extend(["", f"Рабочих: {meta.get('working', '?')} · резервов: {meta.get('reserves', '?')}"
                             f" · без замера скорости: {meta.get('unmeasured', '?')}"])
         if len(display_rows) < len(rows):
@@ -654,13 +608,16 @@ def send_speedcache(chat_id, title="VPN Optimizer — speed-cache"):
 
 
 def notify_nightly_report():
-    report = speedcache_report_html("VPN Optimizer — ночная оптимизация")
+    report = speedcache_report_html("VPN Optimizer — ночная оптимизация завершена")
 
     if report is None:
         return notify_allowed_users(
             "VPN Optimizer: ночная оптимизация завершилась без speed-cache."
         )
 
+    details = os.environ.get("VPN_OPTIMIZER_NIGHT_DETAILS")
+    if details:
+        report += "\n\n" + html.escape(details)
     if os.environ.get("VPN_OPTIMIZER_CATALOG_RETAINED") == "1":
         report += "\n\nОшибка обновления внешней подписки. Прежняя подборка сохранена."
 
@@ -685,9 +642,9 @@ def notify_nightly_report():
 
 
 def notify_nightly_error(message):
-    return notify_allowed_users(
-        "VPN Optimizer: ночная оптимизация — ошибка\n" + message
-    )
+    details = os.environ.get("VPN_OPTIMIZER_NIGHT_DETAILS")
+    report = "VPN Optimizer: ночная оптимизация — ошибка\n" + message
+    return notify_allowed_users(report + ("\n\n" + details if details else ""))
 
 
 HELP_TEXT = f"""VPN-бот.
@@ -703,9 +660,6 @@ VPN Optimizer:
 /recheck — проверить скорость до 18 кандидатов с сохранёнными задержками и при необходимости переключиться. Во время теста VPN-маршрутизация клиентов временно отключена
 /switch — перейти на лучшую альтернативу из сохранённой статистики без нового замера; HTTPS-проверка и возврат при неудаче
 /speedcache — показать последнее сохранённое измерение
-/getsubscription — показать ссылку на исходную подписку для копирования
-/setsubscription <URL> — проверить и заменить Clash-подписку, затем выполнить полную оптимизацию
-{XEOVO_SUBSCRIPTION_HINT}
 /exclude — исключить текущий сервер и выбрать новый
 /excluded — показать исключённые серверы
 /restore N — вернуть сервер №N из списка исключённых
@@ -721,8 +675,7 @@ if MULTI:
                  + """/recheck — перепроверить скорость до 12 подтверждённых кандидатов через TEST
 /switch — выбрать подтверждённую альтернативу и проверить её через ChatGPT Trace
 /speedcache — показать последнее сохранённое измерение
-/getsubscription [источник] — посмотреть источники и ссылку подписки
-/setsubscription <источник> <URL> — заменить подписку одного источника
+/refresh — обновить все источники подписок без проверки серверов
 /exclude — исключить текущий сервер и выбрать новый
 /excluded — показать исключённые серверы
 /restore N — вернуть сервер №N из списка исключённых
@@ -907,19 +860,6 @@ def handle_exclude_current():
     notify_allowed_users(text)
 
 
-def notify_subscription_refresh():
-    sub = get_members()
-
-    label = "VPN Optimizer"
-    members = len(sub)
-    excluded = len(excluded_names())
-
-    notify_allowed_users(
-        f"{label}: подписка обновлена\n"
-        f"Серверов: {members}\n"
-        f"Исключено: {excluded}"
-    )
-
 
 def notify_server_switch(old_tag, new_tag, reason, delay="unknown", protocol=""):
     if not new_tag or old_tag == new_tag:
@@ -1017,25 +957,8 @@ def process_message(message):
         send_message(chat_id, HELP_TEXT)
         return
 
-    command, _, argument = text.partition(" ")
-    if command == "/getsubscription" and (MULTI or not argument):
-        get_subscription(chat_id, argument.strip())
-        return
-
-    if command == "/setsubscription":
-        if MULTI:
-            parts = argument.split()
-            if len(parts) != 2:
-                send_message(chat_id, "Используй /setsubscription <источник> <HTTPS URL>.")
-            else:
-                source, url = parts
-                Thread(target=set_subscription, args=(chat_id, url, source), daemon=True).start()
-            return
-        if not argument.strip():
-            send_message(chat_id, "Используй /setsubscription <URL> со ссылкой HTTPS на Clash-подписку.")
-            return
-        send_message(chat_id, "Проверяю новую подписку. Полная оптимизация может занять около получаса.")
-        Thread(target=set_subscription, args=(chat_id, argument.strip()), daemon=True).start()
+    if text == "/refresh" and MULTI:
+        Thread(target=refresh_subscriptions, args=(chat_id,), daemon=True).start()
         return
 
     if text == "/speed":
@@ -1222,10 +1145,6 @@ def cli_main(argv):
 
     if len(argv) >= 3 and argv[1] == "--notify-nightly-error":
         sys.exit(0 if notify_nightly_error(" ".join(argv[2:])) else 1)
-
-    if len(argv) >= 2 and argv[1] == "--notify-refresh":
-        notify_subscription_refresh()
-        return
 
     if len(argv) >= 6 and argv[1] == "--notify-speed-low":
         ok = notify_speed_low(argv[2], argv[3], argv[4], argv[5])
