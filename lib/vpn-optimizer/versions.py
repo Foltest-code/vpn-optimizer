@@ -6,7 +6,7 @@ import subprocess
 from subscription import run
 
 
-VERSION = "3.1.2"
+VERSION = "3.1.3"
 NUMBER = r"[0-9]+(?:\.[0-9]+){1,2}"
 
 

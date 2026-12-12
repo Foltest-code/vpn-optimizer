@@ -91,9 +91,14 @@ def main(argv=None):
         def multi_selectors():
             tags = [provider_tag(spec) for spec in sources()]
             expected = set(api.provider()).union(*(set(api.provider(tag)) for tag in tags))
-            for name in [config["SELECTOR"], *(slot[0] for slot in test_slots(config))]:
+            # A retired subscription may still have a local provider in the selectors.
+            work = api.selector()
+            available = set(work["all"])
+            if not expected <= available or work["now"] not in available:
+                raise ValueError("Unexpected group membership")
+            for name, _ in test_slots(config):
                 group = api.selector(selector=name)
-                if set(group["all"]) != expected or group["now"] not in expected:
+                if set(group["all"]) != available or group["now"] not in available:
                     raise ValueError("Unexpected group membership")
 
         check("локальные источники подписок и состав рабочих и тестовых групп", multi_selectors)

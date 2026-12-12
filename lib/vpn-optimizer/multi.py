@@ -306,10 +306,12 @@ class Optimizer:
         SOURCE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
         started = int(time.time())
         previous_times = self.state.get("source_refresh", {})
-        times = self.state["source_refresh"] = {}
+        times = self.state["source_refresh"] = dict(previous_times) if self.historical_stats else {}
+        allow_ech_fallback = self.config.get("ALLOW_ECH_FALLBACK") == "1"
         # Downloads are independent; only the main thread touches the live providers.
         with ThreadPoolExecutor(max_workers=min(3, len(self.specs))) as executor:
-            tasks = {spec["id"]: executor.submit(fetch_feed, spec) for spec in self.specs}
+            tasks = {spec["id"]: executor.submit(fetch_feed, spec, allow_ech_fallback=allow_ech_fallback)
+                     for spec in self.specs}
             for spec in self.specs:
                 key = spec["id"]
                 entry = times[key] = {"last_attempt": started}
@@ -393,6 +395,10 @@ class Optimizer:
                                       "export_uri": next((row["uri"] for row in records if "uri" in row), None)}
         legacy = self.api.provider()
         live_names = set(legacy).union(*(set(nodes) for nodes in live.values()))
+        # A retired source's file provider can still hold the current server or a reserve.
+        pinned = ({current, *self.reserves} & members.keys()) - live_names
+        if pinned:
+            live_names.update(pinned.intersection(self.api.selector()["all"]))
         members = {name: row for name, row in members.items() if name in live_names}
         if current not in members and current in legacy:
             match = next((row for rows in profiles.values() for row in rows if row["label"] == current), None)
@@ -752,7 +758,7 @@ class Optimizer:
         return 0 if active_ok else 1
 
 
-def fetch_feed(spec):
+def fetch_feed(spec, *, allow_ech_fallback=False):
     raw = download(spec)
     if raw.strip() == b"Access denied":
         raise RefreshError("проверка содержимого", "Relay отказал в доступе", curl=0, http=200, profiles=0)
@@ -760,7 +766,7 @@ def fetch_feed(spec):
         raise RefreshError("проверка содержимого", "Relay сообщил о недоступности подписки",
                            curl=0, http=200, profiles=0)
     try:
-        return parse_feed(spec, raw)
+        return parse_feed(spec, raw, allow_ech_fallback=allow_ech_fallback)
     except RefreshError:
         raise
     except IO_ERRORS as error:

@@ -20,3 +20,5 @@ CATALOG_ENABLED=0
 # Defaults are 1 for both options. Set to 0 on a subscription consumer.
 HISTORICAL_STATS=1
 DIAGNOSTIC_LOGGING=1
+# Opt in to importing supported VLESS CDN links without ECH.
+# ALLOW_ECH_FALLBACK=1

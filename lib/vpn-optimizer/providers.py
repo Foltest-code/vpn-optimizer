@@ -348,7 +348,25 @@ def download(spec):
             url = redirected
 
 
-def parse_feed(spec, raw):
+def disable_cdn_ech(line):
+    """Keep the original URI encoding except for the verified CDN's ECH parameter."""
+    parsed = urlsplit(line)
+    query = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
+    ech = [key for key in query if key.lower().startswith("ech")]
+    if not ech:
+        return line
+    if (parsed.scheme != "vless" or ech != ["ech"] or len(query["ech"]) != 1
+            or query.get("security") != ["tls"] or query.get("type") != ["ws"]
+            or not query.get("host", [""])[0] or query.get("host") != query.get("sni")
+            or query["sni"][0].lower() == parsed.hostname
+            or not query.get("path", [""])[0].startswith("/")
+            or query.keys() & {"pbk", "sid", "flow", "support-x25519mlkem768"}):
+        raise ValueError("Unsupported ECH options")
+    fields = [field for field in parsed.query.split("&") if unquote(field.partition("=")[0]) != "ech"]
+    return urlunsplit(parsed._replace(query="&".join(fields)))
+
+
+def parse_feed(spec, raw, *, allow_ech_fallback=False):
     records = []
     if spec["format"] == "yaml":
         try:
@@ -397,6 +415,8 @@ def parse_feed(spec, raw):
                 if spec["format"] == "base64-uri":
                     records.append(uri_record(spec, line))
                     continue
+                if allow_ech_fallback:
+                    line = disable_cdn_ech(line)
                 identity, anchor = vless_identity(line)
             except (ValueError, TypeError, KeyError):
                 continue

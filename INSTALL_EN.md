@@ -1,12 +1,14 @@
-# Install VPN Optimizer 3.1.2
+# Install VPN Optimizer 3.1.3
 
-## Upgrade to 3.1.2
+## Upgrade to 3.1.3
 
-On an existing 3.1 or 3.1.1 router with `MULTI_PROVIDER=1`, back up the files being replaced. Copy `bin/vpn-optimize.sh` to `/opt/bin/`, `etc/telegram-vpn-bot/bot.py` to `/opt/etc/telegram-vpn-bot/`, and the changed modules from `lib/vpn-optimizer/` plus `tools/preflight.py` to `/opt/lib/vpn-optimizer/`. Keep the script and bot executable. Restart the Telegram bot service. The watchdog uses the updated code on its next check.
+On a 3.1.2 router, back up the files being replaced. Update `common.py`, `providers.py`, `multi.py`, and `versions.py` in `/opt/lib/vpn-optimizer/` and update `/opt/etc/telegram-vpn-bot/bot.py` and `/opt/lib/vpn-optimizer/preflight.py` from `tools/`. Restart the Telegram bot service. The watchdog uses the updated code on its next check.
 
-Keep the local configuration, source manifest, schedule, state, and log paths. Home uses history and diagnostic logging. Michura uses `HISTORICAL_STATS=0` and `DIAGNOSTIC_LOGGING=0`, keeps logs in RAM, and has publishing disabled. Let the nightly optimization run on schedule.
+On Home, back up the private `/opt/etc/vpn-optimizer-sources.json` manifest and remove the `premier-m` entry. Keep the existing `premier-v` and `xeovo` entries and URLs. Keep Mihomo's existing `optimizer-premier-m` file provider so current profile references remain valid. To re-enable the source, restore its manifest entry.
 
-Verify `/opt/bin/vpn-optimize.sh --version` and Telegram `/refresh`. Run `/opt/bin/python3 /opt/lib/vpn-optimizer/versions.py` to check component releases separately.
+Set `ALLOW_ECH_FALLBACK=1` in `/opt/etc/vpn-optimizer.conf` to import compatible VLESS CDN links using WebSocket and TLS from a `vless-uri` feed. Import removes the ECH parameter from the link. Turning off ECH reduces protection of the server name in the TLS handshake ([RFC 9849](https://www.rfc-editor.org/rfc/rfc9849.html)). The importer excludes these links by default and when the setting is `0`.
+
+Verify `/opt/bin/vpn-optimize.sh --version` and Telegram `/refresh`. Let the nightly optimization run on schedule. Retain Michura's own configuration, including `HISTORICAL_STATS=0`, `DIAGNOSTIC_LOGGING=0`, and logs in RAM.
 
 ## Home multi-provider migration in 3.1
 

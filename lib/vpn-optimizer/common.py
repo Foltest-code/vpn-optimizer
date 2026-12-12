@@ -10,7 +10,7 @@ REQUIRED = ("PROVIDER", "SELECTOR", "TEST_SELECTOR", "RULESET_TAG", "RULESET_PAT
             "MIHOMO_URL", "MIHOMO_SECRET", "PROXY_URL", "TEST_PROXY_URL")
 OPTIONAL = ("NIGHT_HOUR", "NIGHT_TZ", "TG_BOT_TOKEN", "TG_ALLOWED_IDS",
             "CATALOG_ENABLED", "CATALOG_ACCESS_TOKEN", "MULTI_PROVIDER",
-            "HISTORICAL_STATS", "DIAGNOSTIC_LOGGING")
+            "HISTORICAL_STATS", "DIAGNOSTIC_LOGGING", "ALLOW_ECH_FALLBACK")
 SHELL_KEYS = ("PROXY_URL", "TEST_PROXY_URL", "NIGHT_HOUR", "NIGHT_TZ")
 
 
@@ -65,7 +65,7 @@ def load_config(path=CONFIG_FILE):
         raise ValueError("Mihomo API and both proxies require distinct URLs")
     if entries["SELECTOR"] == entries["TEST_SELECTOR"]:
         raise ValueError("SELECTOR and TEST_SELECTOR must differ")
-    for key in ("MULTI_PROVIDER", "HISTORICAL_STATS", "DIAGNOSTIC_LOGGING"):
+    for key in ("MULTI_PROVIDER", "HISTORICAL_STATS", "DIAGNOSTIC_LOGGING", "ALLOW_ECH_FALLBACK"):
         if key in entries and entries[key] not in ("0", "1"):
             raise ValueError(f"{key} must be 0 or 1")
     if not re.fullmatch(r"[^\x00-\x20\x7f]+", entries["MIHOMO_SECRET"]) or not entries["MIHOMO_SECRET"].isascii():

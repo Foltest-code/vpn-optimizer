@@ -26,6 +26,9 @@ REALITY = f"vless://{UUID}@example.com:443?security=reality&pbk={PUBLIC}&sid=caf
 SPEC = {"id": "expanded", "provider": "PremierVPN", "prefix": "PREMIER-V", "format": "vless-uri",
         "url": "https://script.google.com/macros/s/test/exec?key=fake"}
 
+CDN = (f"vless://{UUID}@entry.example:8443?security=tls&type=ws&host=edge.example"
+       "&sni=edge.example&path=%2Fa%3Fid%3D1&encryption=none")
+
 
 class MultiTests(unittest.TestCase):
     def test_trace_requires_http_trace_structure(self):
@@ -59,6 +62,40 @@ class MultiTests(unittest.TestCase):
         self.assertEqual(cache["records"][0]["uri"], uri)
         rendered = providers.render(SPEC, providers.unique(cache["records"])).decode().strip()
         self.assertEqual(rendered.split("#")[0], uri.split("#")[0])
+
+    def test_ech_fallback_is_opt_in_and_deduplicates_before_rendering(self):
+        raw = base64.b64encode(f"{CDN}&ech=config%2B%3D#First%20CDN\n{CDN}#Duplicate".encode())
+        for options in ({}, {"allow_ech_fallback": False}):
+            cache = providers.parse_feed(SPEC, raw, **options)
+            self.assertEqual(cache["incompatible"], 1)
+            self.assertEqual(cache["records"][0]["label"], "Duplicate")
+        cache = providers.parse_feed(SPEC, raw, allow_ech_fallback=True)
+        self.assertEqual((cache["total"], cache["incompatible"]), (2, 0))
+        records = providers.unique(cache["records"])
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["uri"], CDN + "#First%20CDN")
+        self.assertEqual(records[0]["id"], providers.vless_identity(CDN)[0])
+        self.assertTrue(providers.render(SPEC, records).startswith((CDN + "#").encode()))
+        self.assertEqual(base64.b64decode(cache["raw"]), raw)
+
+    def test_ech_fallback_leaves_unsupported_profiles_excluded(self):
+        unsupported = [
+            REALITY + "&ech=config",
+            CDN.replace("type=ws", "type=xhttp") + "&ech=config",
+            CDN.replace("sni=edge.example", "sni=other.example") + "&ech=config",
+            CDN + "&ech=config&ech=again",
+            CDN + "&ech=config&echForce=true",
+            CDN + "&ech=config&unknown=value",
+        ]
+        lines = [CDN, *unsupported]
+        raw = base64.b64encode("\n".join(lines).encode())
+        cache = providers.parse_feed(SPEC, raw, allow_ech_fallback=True)
+        self.assertEqual(cache["incompatible"], len(unsupported))
+        self.assertEqual(cache["records"][0]["uri"], CDN)
+        mixed = providers.parse_feed({**SPEC, "format": "base64-uri"},
+                                     base64.b64encode(f"{CDN}\n{CDN}&ech=config".encode()),
+                                     allow_ech_fallback=True)
+        self.assertEqual(mixed["incompatible"], 1)
 
     def test_mixed_feed_keeps_native_parameters_and_names_independent_of_labels(self):
         spec = {**SPEC, "format": "base64-uri", "url": "https://home.example/feed/key",
@@ -149,6 +186,35 @@ class MultiTests(unittest.TestCase):
             self.assertEqual(optimizer.history, {record["id"]: outcome, "pinned": outcome})
             self.assertIn(record["id"], optimizer.pool)
 
+    def test_retired_source_keeps_referenced_members_outside_candidate_pool(self):
+        retired = {**SPEC, "id": "retired", "prefix": "OLD"}
+        other = {**SPEC, "id": "other", "prefix": "OTHER"}
+        config = {"PROVIDER": "legacy", "TEST_PROXY_URL": "http://127.0.0.1:17891", "TEST_SELECTOR": "TEST"}
+        row = providers.parse_feed(SPEC, base64.b64encode(CDN.encode()))["records"][0]
+        active, reserve, unused = (providers.local_name(retired, key) for key in ("active", "reserve", "unused"))
+        record = {"label": "Former", "provider": "PremierVPN", "id": "old", "protocol": "vless"}
+        current = providers.local_name(SPEC, row["id"])
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.object(providers, "SOURCE_DIR", root), patch.object(multi, "HISTORY", root / "state"), \
+                    patch.object(multi, "MEMBERS", root / "members"), patch.object(multi, "excluded_names", return_value=[]):
+                optimizer = multi.Optimizer(config, [SPEC, other])
+                optimizer.caches[SPEC["id"]] = {"records": [row]}
+                optimizer.api = Mock()
+                optimizer.api.provider.side_effect = lambda tag=None: (
+                    {current: "Vless"} if tag == providers.provider_tag(SPEC) else {})
+                optimizer.api.current.return_value = multi.server_id(active)
+                optimizer.api.selector.return_value = {"all": [active, reserve, unused, current]}
+                optimizer.members = dict.fromkeys((active, reserve, unused), record)
+                optimizer.reserves.append(reserve)
+                optimizer.history["old"] = {"ok": True}
+                optimizer.load_pool()
+        self.assertEqual(set(optimizer.members), {active, reserve, current})
+        self.assertEqual(set(optimizer.pool), {row["id"]})
+        self.assertEqual(optimizer.reserves, [reserve])
+        self.assertEqual(optimizer.history, {"old": {"ok": True}})
+        optimizer.api.select.assert_not_called()
+
     def test_identical_private_write_preserves_the_file(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "state.json"
@@ -186,7 +252,8 @@ class MultiTests(unittest.TestCase):
                                source_refresh={"other": {"last_success": 400}})
         optimizer.reserves.append(providers.local_name(other, old["records"][0]["id"]))
         saved_reserves = list(optimizer.reserves)
-        def fetch(spec):
+        def fetch(spec, *, allow_ech_fallback):
+            self.assertFalse(allow_ech_fallback)
             if spec["id"] == other["id"]:
                 raise providers.RefreshError("загрузка", "ошибка DNS", curl=6)
             return new
@@ -216,7 +283,7 @@ class MultiTests(unittest.TestCase):
             with patch.object(providers, "SOURCE_DIR", root), patch.object(providers, "RUNTIME", root), \
                     patch.object(multi, "SOURCE_DIR", root), patch.object(multi, "MEMBERS", root / "members"), \
                     patch.object(multi, "HISTORY", root / "history"), patch.object(multi, "log") as log, \
-                    patch.object(multi, "fetch_feed", side_effect=lambda spec: dict(fresh)) as fetch:
+                    patch.object(multi, "fetch_feed", side_effect=lambda spec, **kwargs: dict(fresh)) as fetch:
                 optimizer = multi.Optimizer(config, [spec])
                 active = providers.local_name(spec, fresh["records"][0]["id"])
                 optimizer.api = Mock()
@@ -306,10 +373,12 @@ class MultiTests(unittest.TestCase):
                 {**shared, "node": None, "export_uri": uri},
                 {**shared, "node": trojan, "export_uri": None},
                 {**shared, "node": None, "export_uri": uri.replace("path=", "ech=")},
+                {**shared, "node": None, "export_uri": providers.disable_cdn_ech(CDN + "&ech=config#CDN")},
             ]}
             catalog.write_multi(payload)
             contents = json.loads(catalog.CATALOG.read_bytes())
-            self.assertEqual(len(contents["nodes"]), 2)
+            self.assertEqual(len(contents["nodes"]), 3)
+            self.assertEqual(contents["nodes"][2]["uri"], CDN + "#CDN")
             self.assertEqual(contents["nodes"][0]["uri"], uri)
             parsed = urlsplit(contents["nodes"][1]["uri"])
             self.assertEqual(parsed.username, "complex%20%40key")
