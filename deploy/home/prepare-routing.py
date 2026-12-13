@@ -1,6 +1,7 @@
 """Build a staged Home config and personal DIRECT list from a private snapshot."""
 
 import argparse
+from ipaddress import IPv4Address
 import json
 import os
 from pathlib import Path
@@ -25,7 +26,7 @@ SERVICE_RULES = (
 )
 
 
-def update_config(config):
+def update_config(config, youtube_vpn_client=None):
     rules = config["rules"]
     providers = config["rule-providers"]
     vpn_rules = [
@@ -50,8 +51,22 @@ def update_config(config):
 
     service_providers = {f"home-{name}" for name, _ in SERVICE_RULES}
     local, source_direct, source_vpn = [], [], []
+    youtube_overrides = {
+        f"AND,((SRC-IP-CIDR,{rule.split(',')[1]}),(RULE-SET,home-youtube)),{vpn}"
+        for rule in rules
+        if rule.startswith("SRC-IP-CIDR,") and rule.endswith("/32,DIRECT")
+    }
+    youtube_first = [rule for rule in rules if rule in youtube_overrides]
+    if youtube_vpn_client is not None:
+        override = f"AND,((SRC-IP-CIDR,{youtube_vpn_client}/32),(RULE-SET,home-youtube)),{vpn}"
+        if override not in youtube_overrides:
+            raise ValueError("The YouTube client must already have a host-specific DIRECT rule")
+        if override not in youtube_first:
+            youtube_first.append(override)
     for rule in rules[:-1]:
         kind, value, *options = rule.split(",")
+        if rule in youtube_overrides:
+            continue
         if kind == "SRC-IP-CIDR" and options == ["DIRECT"]:
             source_direct.append(rule)
         elif kind == "SRC-IP-CIDR" and options == [vpn]:
@@ -75,7 +90,7 @@ def update_config(config):
     config["rule-providers"] = {tag: provider for tag, provider in providers.items() if tag in kept}
     config["rule-providers"].update(new_services)
     config["rules"] = [
-        *local, *source_direct, f"RULE-SET,{PERSONAL},DIRECT", *ZONES,
+        *local, *youtube_first, *source_direct, f"RULE-SET,{PERSONAL},DIRECT", *ZONES,
         f"RULE-SET,{REGIONAL},DIRECT", *source_vpn,
         *(f"RULE-SET,home-{name},{vpn if action == 'VPN' else action}"
           for name, action in SERVICE_RULES),
@@ -97,10 +112,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("current", type=Path)
     parser.add_argument("stage", type=Path, help="new private staging directory")
+    parser.add_argument("--youtube-vpn-client", type=IPv4Address,
+                        help="existing DIRECT client whose YouTube traffic should use VPN")
     args = parser.parse_args()
 
     config = json.loads(args.current.read_text(encoding="utf-8"))
-    update_config(config)
+    update_config(config, args.youtube_vpn_client)
     personal = args.current.parent / "rules" / "custom-2.list"
     domains = update_personal_domains(personal.read_text(encoding="utf-8"))
     os.umask(0o077)
