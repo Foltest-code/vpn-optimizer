@@ -10,7 +10,7 @@ PERSONAL = "custom-2"
 USER_VPN = "optimizer-domains"
 REGIONAL = "category-ru"
 ZONES = tuple(f"DOMAIN-SUFFIX,{zone},DIRECT" for zone in ("ru", "xn--p1ai", "su"))
-ADDITIONAL_DIRECT = ("habr.com", "habrastorage.org")
+ADDITIONAL_DIRECT = ("habr.com", "habrastorage.org", "4pda.to")
 REPLACED = {
     "youtube", "telegram", "openai", "rkn", "unavailable-in-russia",
     "instagram", "discord-full", "custom-1", "custom-3", "custom-4",
