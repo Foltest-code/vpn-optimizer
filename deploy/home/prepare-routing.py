@@ -5,10 +5,14 @@ from ipaddress import IPv4Address
 import json
 import os
 from pathlib import Path
+from shutil import copyfile
 
 PERSONAL = "custom-2"
 USER_VPN = "optimizer-domains"
 REGIONAL = "category-ru"
+GEOIP_RU = "geoip-ru"
+GEOIP_RU_FILE = "geoip-ru.yaml"
+GEOIP_RU_RULE = f"RULE-SET,{GEOIP_RU},DIRECT,no-resolve"
 ZONES = tuple(f"DOMAIN-SUFFIX,{zone},DIRECT" for zone in ("ru", "xn--p1ai", "su"))
 ADDITIONAL_DIRECT = ("habr.com", "habrastorage.org", "4pda.to")
 REPLACED = {
@@ -75,7 +79,9 @@ def update_config(config, youtube_vpn_client=None):
             local.append(rule)
         elif rule in ("DOMAIN-SUFFIX,local,DIRECT", "DOMAIN-SUFFIX,lan,DIRECT"):
             local.append(rule)
-        elif rule in ZONES or (kind == "RULE-SET" and value in kept | REPLACED | service_providers):
+        elif rule in ZONES or rule == GEOIP_RU_RULE or (
+            kind == "RULE-SET" and value in kept | REPLACED | service_providers
+        ):
             continue
         else:
             raise ValueError("An existing rule needs review before migration")
@@ -89,12 +95,16 @@ def update_config(config, youtube_vpn_client=None):
     }
     config["rule-providers"] = {tag: provider for tag, provider in providers.items() if tag in kept}
     config["rule-providers"].update(new_services)
+    config["rule-providers"][GEOIP_RU] = {
+        "type": "file", "behavior": "ipcidr", "format": "yaml",
+        "path": f"./rules/{GEOIP_RU_FILE}",
+    }
     config["rules"] = [
         *local, *youtube_first, *source_direct, f"RULE-SET,{PERSONAL},DIRECT", *ZONES,
         f"RULE-SET,{REGIONAL},DIRECT", *source_vpn,
         *(f"RULE-SET,home-{name},{vpn if action == 'VPN' else action}"
           for name, action in SERVICE_RULES),
-        f"RULE-SET,{USER_VPN},{vpn}", f"MATCH,{vpn}",
+        f"RULE-SET,{USER_VPN},{vpn}", GEOIP_RU_RULE, f"MATCH,{vpn}",
     ]
 
 
@@ -124,6 +134,8 @@ def main():
     args.stage.mkdir()
     rules_dir = args.stage / "rules"
     rules_dir.mkdir()
+    bundled_rules = Path(__file__).parent / "opt/etc/mihomo/rules"
+    copyfile(bundled_rules / GEOIP_RU_FILE, rules_dir / GEOIP_RU_FILE)
     (rules_dir / personal.name).write_text(domains, encoding="utf-8")
     (args.stage / args.current.name).write_text(
         json.dumps(config, ensure_ascii=False) + "\n", encoding="utf-8"
