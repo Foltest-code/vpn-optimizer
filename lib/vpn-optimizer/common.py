@@ -10,7 +10,7 @@ REQUIRED = ("PROVIDER", "SELECTOR", "TEST_SELECTOR", "RULESET_TAG", "RULESET_PAT
             "MIHOMO_URL", "MIHOMO_SECRET", "PROXY_URL", "TEST_PROXY_URL")
 OPTIONAL = ("NIGHT_HOUR", "NIGHT_TZ", "TG_BOT_TOKEN", "TG_ALLOWED_IDS",
             "CATALOG_ENABLED", "CATALOG_ACCESS_TOKEN", "MULTI_PROVIDER",
-            "HISTORICAL_STATS", "DIAGNOSTIC_LOGGING", "ALLOW_ECH_FALLBACK")
+            "HISTORICAL_STATS", "DIAGNOSTIC_LOGGING", "ALLOW_ECH_FALLBACK", "SPEED_PROVIDER_PRIORITY")
 SHELL_KEYS = ("PROXY_URL", "TEST_PROXY_URL", "NIGHT_HOUR", "NIGHT_TZ")
 
 
@@ -36,8 +36,9 @@ def load_config(path=CONFIG_FILE):
                     continue
                 key, separator, value = line.partition("=")
                 if (not separator or key not in REQUIRED + OPTIONAL
-                        or key in entries or not value or value != value.strip()
-                        or value.startswith("REPLACE_")):
+                        or key in entries
+                        or (key != "SPEED_PROVIDER_PRIORITY"
+                            and (not value or value != value.strip() or value.startswith("REPLACE_")))):
                     raise ValueError(f"Invalid config entry at line {number}")
                 entries[key] = value
     except (OSError, UnicodeError):

@@ -1,4 +1,4 @@
-# VPN Optimizer v3.0. Config file: /opt/etc/vpn-optimizer.conf, root, mode 0600.
+# VPN Optimizer 3.1.4. Config file: /opt/etc/vpn-optimizer.conf, root, mode 0600.
 # KEY=VALUE without shell quoting or interpolation. Replace all placeholders.
 MIHOMO_URL=http://127.0.0.1:19090
 MIHOMO_SECRET=REPLACE_WITH_MIHOMO_SECRET
@@ -22,3 +22,6 @@ HISTORICAL_STATS=1
 DIAGNOSTIC_LOGGING=1
 # Opt in to importing supported VLESS CDN links without ECH.
 # ALLOW_ECH_FALLBACK=1
+# Optional night speed quotas in queue order. Total quota must be at most 12.
+# Home policy (PremierVPN, then Xeovo). Omit to use the previous selection.
+# SPEED_PROVIDER_PRIORITY="premier:5,xeovo:3"

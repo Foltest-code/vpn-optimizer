@@ -1,4 +1,4 @@
-# VPN Optimizer 3.1.3
+# VPN Optimizer 3.1.4
 
 VPN Optimizer для маршрутизаторов с XKeen, Mihomo и Entware. VPN Optimizer for routers running XKeen, Mihomo, and Entware.
 

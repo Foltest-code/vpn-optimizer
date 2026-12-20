@@ -1,11 +1,13 @@
 import base64
 from collections import Counter
+from contextlib import nullcontext
 import importlib.util
 import json
 import subprocess
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+from threading import Barrier
 import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
@@ -135,6 +137,107 @@ class MultiTests(unittest.TestCase):
             self.assertEqual(run.call_count, 1)
             self.assertIn("--noproxy", run.call_args.args[0])
             self.assertNotIn("--insecure", run.call_args.args[0])
+
+    def test_speed_priority_plans(self):
+        xeovo = {**SPEC, "id": "xeovo", "provider": "Xeovo"}
+        pool = {profile: {"provider": provider, "providers": [provider]}
+                for prefix, provider in (("x", "Xeovo"), ("p", "PremierVPN"))
+                for profile in (f"{prefix}{i}" for i in range(1, 15))}
+        # A shared identity belongs to the provider of the profile actually probed.
+        pool["x1"]["providers"].append("PremierVPN")
+        latency = list(pool)
+        cases = [
+            ('"premier:5,xeovo:3"', latency, list(pool)[14:19] + latency[:7]),
+            ("xeovo:3,premier:5", latency, latency[:3] + latency[14:19] + latency[3:7]),
+            ("premier:2,xeovo:4", latency, latency[14:16] + latency[:10]),
+            ("premier:6,xeovo:4", [*latency[:14], "p1"], ["p1", *latency[:11]]),
+            ("premier:5,xeovo:3", latency[:14], latency[:12]),
+            ("premier:12", latency, latency[14:26]),
+            (None, latency, latency[:12]),
+        ]
+        for raw, working, expected in cases:
+            with self.subTest(raw=raw, working=len(working)):
+                specs = [SPEC, xeovo] if "p1" in working else [xeovo]
+                priority = multi.speed_provider_priority(raw, specs)
+                plan = multi.speed_candidates(working, pool, priority)
+                self.assertEqual(plan, expected)
+                self.assertLessEqual(len(plan), 12)
+                self.assertEqual(len(plan), len(set(plan)))
+
+    def test_speed_priority_validation(self):
+        for raw in ("", "premier", "premier:0", "premier:-1", "premier:13",
+                    "premier:5,xeovo:8", "premier:3,PremierVPN:2", "unknown:2", "premier:5,"):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                multi.speed_provider_priority(raw, [SPEC])
+        self.assertEqual(multi.speed_provider_priority("PremierVPN:3", [SPEC]), {"PremierVPN": 3})
+
+    def test_speed_measurements_use_independent_slots(self):
+        optimizer = object.__new__(multi.Optimizer)
+        optimizer.slots = list(range(multi.WORKERS))
+        optimizer.pool = {identity: {"name": identity} for identity in optimizer.slots}
+        results = {identity: {"speed": None} for identity in optimizer.pool}
+        started = Barrier(len(optimizer.slots), timeout=3)
+
+        def via_test(name, slot, action):
+            self.assertIs(action, multi.download_speed)
+            started.wait()
+            return name + slot + 1
+
+        optimizer.via_test = Mock(side_effect=via_test)
+        optimizer.measure_speed(list(optimizer.pool), results, parallel=True)
+        self.assertCountEqual([call.args[0] for call in optimizer.via_test.call_args_list], optimizer.pool.keys())
+        self.assertCountEqual([call.args[1] for call in optimizer.via_test.call_args_list], optimizer.slots)
+        self.assertTrue(all(result["speed"] for result in results.values()))
+
+    def test_night_speed_priority_preserves_trace_and_ranking_and_reports_actual_samples(self):
+        xeovo = {**SPEC, "id": "xeovo", "provider": "Xeovo"}
+        names = {identity: {"provider": provider, "providers": [provider], "name": identity}
+                 for identity, provider in (("a", "Xeovo"), ("b", "PremierVPN"), ("c", "Xeovo"))}
+        for raw, expected, policy in [
+            ("premier:2,xeovo:1", ["b", "a", "c"], "PremierVPN:2, Xeovo:1"),
+            ("premier:bad", ["a", "b", "c"], "прежний отбор (ошибка SPEED_PROVIDER_PRIORITY)"),
+            (None, ["a", "b", "c"], "прежний отбор"),
+        ]:
+            with self.subTest(raw=raw), TemporaryDirectory() as root:
+                optimizer = object.__new__(multi.Optimizer)
+                optimizer.config = {"SPEED_PROVIDER_PRIORITY": raw}
+                optimizer.specs = [SPEC, xeovo]
+                optimizer.pool = names
+                optimizer.api = Mock()
+                optimizer.api.current.return_value = "nold"
+                optimizer.history = {}
+                optimizer.reserves = []
+                optimizer.state = {}
+                optimizer.refresh_report = {}
+                optimizer.historical_stats = False
+                optimizer.diagnostic_logging = False
+                optimizer.refresh = Mock()
+                optimizer.restore_test = nullcontext
+                optimizer.switch = Mock(return_value=True)
+                optimizer.remember = Mock()
+                optimizer.save = Mock()
+                results = {identity: {"ok": True, "delay": delay, "speed": None, "at": 1}
+                           for delay, identity in enumerate(names, 1)}
+                optimizer.check_all = Mock(side_effect=lambda output: output.update(results))
+                def measure(plan, output, *, parallel):
+                    self.assertEqual(plan, expected)
+                    self.assertEqual(parallel, raw == "premier:2,xeovo:1")
+                    output["a"]["speed"] = 25
+                    output["c"]["speed"] = 12
+
+                optimizer.measure_speed = Mock(side_effect=measure)
+                with patch.object(multi, "STATE", Path(root)), patch.object(multi, "log") as log:
+                    self.assertEqual(optimizer.optimize("normal", 1, "2026-12-21"), (True, False))
+                optimizer.check_all.assert_called_once()
+                self.assertEqual(optimizer.switch.call_args.args[0], "a")
+                self.assertEqual(optimizer.reserves, ["b", "c"])
+                self.assertEqual(any("SPEED_PROVIDER_PRIORITY:" in call.args[0] for call in log.call_args_list),
+                                 raw == "premier:bad")
+                meta = (Path(root) / "speed-cache.meta").read_text()
+                self.assertIn(f"speed_policy={policy}\n", meta)
+                self.assertIn("speed_by_provider=PremierVPN: 1, Xeovo: 2\n", meta)
+                self.assertIn("PremierVPN: GOOD 0, RESERVE 0, SLOW 0, UNMEASURED 1", meta)
+                self.assertIn("Xeovo: GOOD 1, RESERVE 1, SLOW 0, UNMEASURED 0", meta)
 
     def test_provider_totals_do_not_double_count_or_misstate_unchecked(self):
         specs = [SPEC, {**SPEC, "id": "native"}]
@@ -349,6 +452,7 @@ class MultiTests(unittest.TestCase):
                     patch.object(multi, "check_versions", return_value="XKeen — проверка недоступна") as check:
                 optimizer = factory.return_value
                 optimizer.state = {}
+                optimizer.speed_summary = {}
                 optimizer.refresh_report = {"expanded": ("error", "cached")}
                 optimizer.refresh_details = {"expanded": "expanded — curl 6"}
                 optimizer.optimize.side_effect = [(False, False), (True, False)]

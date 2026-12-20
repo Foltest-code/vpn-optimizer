@@ -1,4 +1,4 @@
-# VPN Optimizer 3.1.3
+# VPN Optimizer 3.1.4
 
 **English** · [Русский](README_RU.md)
 
@@ -8,10 +8,12 @@ The nightly run deduplicates profiles by connection parameters, checks every com
 
 The Home catalog at its existing HTTPS address publishes exportable working profiles as Base64-encoded share links after a successful full run. It preserves the original XHTTP links. Provider statistics are appended to `/opt/var/lib/vpn-optimizer/provider-stats.csv`.
 
+Each router can set speed-test selection order and quotas with [`SPEED_PROVIDER_PRIORITY`](INSTALL_EN.md#provider-speed-test-quotas). The nightly report shows candidate counts by provider.
+
 In an authorized private chat, `/refresh` updates all configured sources and reports the result and received profile count for each. The next scheduled cycle checks new and changed profiles. Source addresses are set in the local `/opt/etc/vpn-optimizer-sources.json` manifest.
 
 The nightly report distinguishes source failures from optimization failures and includes the last successful refresh time and cache age when known. Once per night, Optimizer checks for stable XKeen and Mihomo releases and reports available updates or check failures. Third-party components are installed manually.
 
-[Upgrade from 3.1.2](INSTALL_EN.md#upgrade-to-313) · [Google Relay source](google-relay/README.md)
+[Upgrade from 3.1.3](INSTALL_EN.md#upgrade-to-314) · [Google Relay source](google-relay/README.md)
 
 [Home migration and rollback](INSTALL_EN.md#home-multi-provider-migration-in-31) · [MIT license](LICENSE)

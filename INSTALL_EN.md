@@ -1,4 +1,32 @@
-# Install VPN Optimizer 3.1.3
+# Install VPN Optimizer 3.1.4
+
+## Upgrade to 3.1.4
+
+On a 3.1.3 router, back up `/opt/etc/vpn-optimizer.conf`, the files being
+replaced, and the state under `/opt/var/lib/vpn-optimizer/`. Update `common.py`,
+`multi.py`, and `versions.py` in `/opt/lib/vpn-optimizer/` and
+`/opt/etc/telegram-vpn-bot/bot.py`. Restart the Telegram bot service and check
+`/opt/bin/vpn-optimize.sh --version`. The watchdog uses the updated code on its
+next check.
+
+### Provider speed-test quotas
+
+On Home, add `SPEED_PROVIDER_PRIORITY="premier:5,xeovo:3"` to
+`/opt/etc/vpn-optimizer.conf`. Each router has its own setting. Edit the
+order and numbers in this line and keep the file mode at `0600`. The next
+full cycle reads the policy at startup. Names match the manifest's `provider`
+field case-insensitively. `premier` is an alias for `PremierVPN`. Use positive
+integer quotas that sum to at most 12. Remove or comment out the line to use
+the previous selection. Invalid values log a diagnostic and use the previous
+selection.
+
+The cycle queues the fastest working profiles by latency for each listed
+provider in order. Any remaining slots up to the limit of 12 are filled
+by latency from the remaining profiles. For a configured policy, measurements
+run concurrently in the existing TEST slots. The Telegram report includes the
+policy and candidate counts. The latest `speed-cache.meta` records outcomes by
+provider, and `provider-stats.csv` continues to collect history. Wait for the
+scheduled nightly run.
 
 ## Upgrade to 3.1.3
 

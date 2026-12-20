@@ -209,6 +209,22 @@ print(epoch if sys.argv[1]=='+%s' else time.strftime(sys.argv[1][1:],time.localt
         bot.update(SPEED_CACHE=str(self.cache), SPEED_META=str(self.cache.parent/'speed-cache.meta'))
         self.assertIn('использована сохранённая подписка', bot['speedcache_report_html']('test'))
 
+    def test_speed_priority_config_and_night_report(self):
+        for raw in ('"premier:5,xeovo:3"', '', 'invalid'):
+            self.set_config(SPEED_PROVIDER_PRIORITY=raw)
+            self.assertEqual(self.config()['SPEED_PROVIDER_PRIORITY'], raw)
+        bot = self.bot()
+        bot.update(MULTI=True, get_members=lambda: {},
+                   read_speed_cache=lambda: [
+                       {'tag': 'a', 'delay': 1, 'speed': 25, 'class': 'GOOD', 'selected': True}],
+                   read_key_values=lambda _: {'version': '3.1.4', 'refresh': 'cached',
+                                               'speed_policy': 'PremierVPN:5, Xeovo:3',
+                                               'speed_by_provider': 'PremierVPN: 5, Xeovo: 7'})
+        report = bot['speedcache_report_html']('test')
+        self.assertIn('Квоты Speed: PremierVPN:5, Xeovo:3 · кандидаты: PremierVPN: 5, Xeovo: 7', report)
+        self.assertIn('Подписка: cached', report)
+        self.assertIn('Рабочих:', report)
+
     def test_night_selects_working_slow_candidate_when_latency_and_speed_are_missing(self):
         self.clock(1767312000)
         self.set_state(members=['a', 'b'], delays={'a': 0, 'b': 0}, speeds={'b': 0},

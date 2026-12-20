@@ -1,5 +1,5 @@
 """VPN Optimizer multi-provider scheduling, benchmarking and recovery."""
-from collections import Counter
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, contextmanager
 import csv
@@ -191,6 +191,47 @@ def reserve_pool(ranked, active, provenance):
     return (chosen + [item for item in alternatives if item not in chosen])[:RESERVES]
 
 
+def speed_provider_priority(raw, specs):
+    if raw is None:
+        return {}
+    if raw.startswith('"') and raw.endswith('"'):
+        raw = raw[1:-1]
+    providers = {name.lower(): name for name in ("PremierVPN", "Xeovo")}
+    providers.update((spec["provider"].lower(), spec["provider"]) for spec in specs)
+    providers.setdefault("premier", providers["premiervpn"])
+    priority = {}
+    for entry in raw.split(","):
+        match = re.fullmatch(r"([A-Za-z0-9_-]+):([1-9][0-9]?)", entry.strip())
+        if match is None:
+            raise ValueError("ожидается список провайдер:квота")
+        provider = providers.get(match[1].lower())
+        if provider is None or provider in priority:
+            raise ValueError("неизвестный или повторяющийся провайдер")
+        priority[provider] = int(match[2])
+    if sum(priority.values()) > SPEED_LIMIT:
+        raise ValueError(f"сумма квот превышает {SPEED_LIMIT}")
+    return priority
+
+
+def speed_candidates(best_latency, pool, priority):
+    if priority:
+        selected = {}
+        for provider, quota in priority.items():
+            for identity in best_latency:
+                if pool[identity]["provider"] == provider and identity not in selected:
+                    selected[identity] = None
+                    quota -= 1
+                    if quota == 0:
+                        break
+    else:
+        first_by_provider = {}
+        for identity in best_latency:
+            for provider in pool[identity]["providers"]:
+                first_by_provider.setdefault(provider, identity)
+        selected = dict.fromkeys(first_by_provider.values())
+    return list(dict.fromkeys([*selected, *best_latency]))[:SPEED_LIMIT]
+
+
 def stats_rows(stamp, specs, caches, refresh, results):
     def row(provider, source, keys):
         chosen = set().union(*[entry[0] for entry in keys])
@@ -247,6 +288,7 @@ class Optimizer:
         self.pool = {}
         self.refresh_report = {}
         self.refresh_details = {}
+        self.speed_summary = {}
 
     def save(self):
         save_json(HISTORY, self.state)
@@ -484,6 +526,32 @@ class Optimizer:
             raise RuntimeError("Could not restore the work selector")
         return False
 
+    def measure_speed(self, plan, results, *, parallel):
+        def measure(identity, slot):
+            try:
+                results[identity]["speed"] = self.via_test(self.pool[identity]["name"], slot, download_speed)
+            except IO_ERRORS:
+                pass
+
+        if not parallel:
+            for identity in plan:
+                measure(identity, self.slots[0])
+            return
+
+        queue = deque(plan)
+
+        def measure_lane(slot):
+            while True:
+                try:
+                    identity = queue.popleft()
+                except IndexError:
+                    return
+                measure(identity, slot)
+
+        with ThreadPoolExecutor(max_workers=len(self.slots)) as executor:
+            for task in as_completed([executor.submit(measure_lane, slot) for slot in self.slots]):
+                task.result()
+
     def optimize(self, mode, started, date):
         full = mode != "--recheck"
         results = {}
@@ -507,18 +575,18 @@ class Optimizer:
                         results[identity] = self.check(self.pool[identity]["name"], self.slots[0])
                 working = [identity for identity, result in results.items() if result and result["ok"]]
                 best_latency = sorted(working, key=lambda identity: results[identity]["delay"])
-                # Spread the bounded speed samples among available providers.
-                first_by_provider = {}
-                for identity in best_latency:
-                    for provider in self.pool[identity]["providers"]:
-                        first_by_provider.setdefault(provider, identity)
-                speed_plan = list(dict.fromkeys([*first_by_provider.values(), *best_latency]))[:SPEED_LIMIT]
-                for identity in speed_plan:
+                priority = {}
+                invalid_priority = False
+                if full:
                     try:
-                        results[identity]["speed"] = self.via_test(
-                            self.pool[identity]["name"], self.slots[0], download_speed)
-                    except IO_ERRORS:
-                        continue
+                        priority = speed_provider_priority(self.config.get("SPEED_PROVIDER_PRIORITY"), self.specs)
+                    except ValueError as error:
+                        invalid_priority = True
+                        log(f"SPEED_PROVIDER_PRIORITY: {error}. Используется прежний отбор.")
+                speed_plan = speed_candidates(best_latency, self.pool, priority)
+                self.measure_speed(speed_plan, results, parallel=bool(priority))
+                if full:
+                    self.speed_summary = self.summarize_speed(speed_plan, results, priority, invalid_priority)
             for identity, result in results.items():
                 self.remember(identity, result)
                 if result is not None:
@@ -552,6 +620,24 @@ class Optimizer:
                 write_stats(datetime.fromtimestamp(started).astimezone().isoformat(timespec="seconds"),
                             self.specs, self.caches, self.refresh_report, results)
 
+    def summarize_speed(self, plan, results, priority, invalid):
+        policy = ", ".join(f"{provider}:{quota}" for provider, quota in priority.items()) or "прежний отбор"
+        if invalid:
+            policy += " (ошибка SPEED_PROVIDER_PRIORITY)"
+        outcomes = {provider: Counter() for provider in
+                    dict.fromkeys([*priority, *(spec["provider"] for spec in self.specs)])}
+        for identity in plan:
+            provider = self.pool[identity]["provider"]
+            outcomes[provider][category(results[identity]["speed"])] += 1
+        return {
+            "speed_policy": policy,
+            "speed_by_provider": ", ".join(f"{provider}: {sum(counts.values())}"
+                                           for provider, counts in outcomes.items()),
+            "speed_results_by_provider": " | ".join(
+                f"{provider}: " + ", ".join(f"{key} {counts[key]}" for key in CLASSES)
+                for provider, counts in outcomes.items()),
+        }
+
     def write_report(self, ranked, results, selected, kind, date, started, samples):
         rows = []
         counts = Counter()
@@ -570,6 +656,8 @@ class Optimizer:
                   "subscription_total": len(self.pool), "speed_tested": samples,
                   "selected": server_id(self.pool[selected]["name"]), "routing": "unchanged",
                   "reserves": len(self.reserves), "working": len(ranked)}
+        if kind != "recheck":
+            values.update(self.speed_summary)
         values.update({key.lower(): counts[key] for key in CLASSES})
         atomic_write(STATE / "speed-cache.meta", "".join(f"{k}={v}\n" for k, v in values.items()).encode())
 
@@ -861,6 +949,9 @@ def main(arguments):
             heading = ("Ошибки обновления источников. Использован кеш."
                        if ok and used_cache else "Ошибки обновления источников.")
             details.append(heading + "\n" + "\n".join(errors))
+        if not ok and optimizer.speed_summary:
+            details.append(f"Квоты Speed: {optimizer.speed_summary['speed_policy']} · "
+                           f"кандидаты: {optimizer.speed_summary['speed_by_provider']}")
         if check_updates:
             versions = check_versions()
             if versions:
