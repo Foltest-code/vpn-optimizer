@@ -62,6 +62,25 @@ tg_opener = urllib.request.build_opener(
 )
 
 
+class TelegramError(RuntimeError):
+    pass
+
+
+def transport_reason(error):
+    reason = error.reason if isinstance(error, urllib.error.URLError) else error
+    name = type(reason).__name__
+    number = getattr(reason, "errno", None)
+    return f"{name}, errno={number}" if type(number) is int else name
+
+
+def log_bot_error(stage, error):
+    detail = str(error) if isinstance(error, TelegramError) else type(error).__name__
+    if type(error) is RuntimeError and re.fullmatch(r"Mihomo (?:GET|PUT) (?:failed|returned HTTP \d+)", str(error)):
+        detail = str(error)
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    print(f"{stamp} ERROR {stage}: {detail}", flush=True)
+
+
 def telegram(method, data=None, timeout=65):
     url = f"https://api.telegram.org/bot{TOKEN}/{method}"
 
@@ -81,21 +100,26 @@ def telegram(method, data=None, timeout=65):
     try:
         with tg_opener.open(request, timeout=timeout) as response:
             result = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        # Log the status, since the exception itself can contain the bot token.
+        raise TelegramError(f"Telegram {method} via VPN: HTTP {error.code}") from None
     except Exception as error:
-        # HTTPError может содержать полный URL с секретным bot token.
+        vpn_reason = transport_reason(error)
         if not MULTI or method != "sendMessage":
-            raise RuntimeError(f"Telegram transport error ({type(error).__name__})") from None
+            raise TelegramError(f"Telegram {method} via VPN: {vpn_reason}") from None
         # Error alerts must also be able to leave Home while the active VPN is unavailable.
         try:
             direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             with direct.open(request, timeout=timeout) as response:
                 result = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as direct_error:
+            raise TelegramError(f"Telegram {method}: VPN {vpn_reason}, DIRECT HTTP {direct_error.code}") from None
         except Exception as direct_error:
-            raise RuntimeError(f"Telegram transport error ({type(direct_error).__name__})") from None
+            raise TelegramError(f"Telegram {method}: VPN {vpn_reason}, DIRECT {transport_reason(direct_error)}") from None
 
     if not result.get("ok"):
         code = result.get("error_code")
-        raise RuntimeError(f"Telegram API error code={code if type(code) is int else 'unknown'}")
+        raise TelegramError(f"Telegram {method} API error code={code if type(code) is int else 'unknown'}")
 
     return result["result"]
 
@@ -227,6 +251,7 @@ def run_speed_current():
     output = result.stdout.decode("utf-8", errors="replace").strip()
 
     if result.returncode != 0:
+        log_bot_error(f"/speed, watchdog exit={result.returncode}", RuntimeError())
         detail = output.splitlines()[-1] if output else "неизвестная ошибка"
         raise RuntimeError(f"speed-test завершился с ошибкой: {detail}")
 
@@ -550,7 +575,7 @@ def speedcache_report_html(title="VPN Optimizer — speed-cache"):
         "skipped": "без обновления (recheck)" if run_kind == "recheck" else "неизвестно",
     }.get(refresh, "неизвестно")
 
-    multi_report = MULTI and meta.get("version") in ("3.1", "3.1.1", "3.1.2", "3.1.3", "3.1.4")
+    multi_report = MULTI and meta.get("version") in ("3.1", "3.1.1", "3.1.2", "3.1.3", "3.1.4", "3.1.5")
     if multi_report:
         refresh_text = refresh
     routing_text = "без изменений" if meta.get("routing") == "unchanged" else "—"
@@ -1133,13 +1158,21 @@ def main():
                     chat_id = message.get("chat", {}).get("id")
 
                     if sender_id in ALLOWED_USERS:
-                        send_message(
-                            chat_id,
-                            f"Ошибка Mihomo/бота ({type(error).__name__}). Проверь локальные API и настройки."
-                        )
+                        command = ((message.get("text") or "").split(maxsplit=1) or [""])[0]
+                        known = {"/start", "/help", "/?", "/refresh", "/speed", "/recheck",
+                                 "/switch", "/speedcache", "/excluded", "/exclude", "/restoreall",
+                                 "/restore", "/list", "/check", "/del"}
+                        log_bot_error(command if command in known else "message", error)
+                        text = ("Telegram не принял ответ бота. Повтори команду позже."
+                                if isinstance(error, TelegramError) else
+                                f"Ошибка Mihomo/бота ({type(error).__name__}). Проверь локальные API и настройки.")
+                        try:
+                            send_message(chat_id, text)
+                        except TelegramError as send_error:
+                            log_bot_error("command reply", send_error)
 
         except Exception as error:
-            print(f"ERROR ({type(error).__name__})", flush=True)
+            log_bot_error("polling", error)
             time.sleep(5)
 
 

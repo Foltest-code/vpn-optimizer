@@ -44,6 +44,27 @@ class ReleaseTests(baseline.Fixture, unittest.TestCase):
         exec(compile(self.bot_code(), '<isolated_bot>', 'exec'), namespace)
         return namespace
 
+    def test_telegram_diagnostics_omit_request_secrets(self):
+        from urllib.error import HTTPError, URLError
+
+        bot = self.bot()
+        secret = "sentinel-private-token"
+        bot.update(TOKEN=secret, MULTI=True)
+        for error, expected in (
+            (HTTPError(f"https://api.telegram.org/bot{secret}/getUpdates",
+                       429, secret, {}, None), "HTTP 429"),
+            (URLError(ConnectionRefusedError(61, secret)), "ConnectionRefusedError, errno=61"),
+        ):
+            with self.subTest(expected=expected), patch.object(bot['tg_opener'], 'open', side_effect=error):
+                with self.assertRaises(bot['TelegramError']) as raised:
+                    bot['telegram']('getUpdates')
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    bot['log_bot_error']('polling', raised.exception)
+                self.assertIn(expected, output.getvalue())
+                self.assertNotIn(secret, output.getvalue())
+                self.assertNotIn('https://', output.getvalue())
+
     def run_optimizer(self, mode='normal'):
         return subprocess.run([str(self.opt/'bin/vpn-optimize.sh'),mode],
                               env=self.env,capture_output=True,text=True,timeout=45)
@@ -217,7 +238,7 @@ print(epoch if sys.argv[1]=='+%s' else time.strftime(sys.argv[1][1:],time.localt
         bot.update(MULTI=True, get_members=lambda: {},
                    read_speed_cache=lambda: [
                        {'tag': 'a', 'delay': 1, 'speed': 25, 'class': 'GOOD', 'selected': True}],
-                   read_key_values=lambda _: {'version': '3.1.4', 'refresh': 'cached',
+                   read_key_values=lambda _: {'version': '3.1.5', 'refresh': 'cached',
                                                'speed_policy': 'PremierVPN:5, Xeovo:3',
                                                'speed_by_provider': 'PremierVPN: 5, Xeovo: 7'})
         report = bot['speedcache_report_html']('test')

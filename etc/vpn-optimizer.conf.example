@@ -1,4 +1,4 @@
-# VPN Optimizer 3.1.4. Config file: /opt/etc/vpn-optimizer.conf, root, mode 0600.
+# VPN Optimizer 3.1.5. Config file: /opt/etc/vpn-optimizer.conf, root, mode 0600.
 # KEY=VALUE without shell quoting or interpolation. Replace all placeholders.
 MIHOMO_URL=http://127.0.0.1:19090
 MIHOMO_SECRET=REPLACE_WITH_MIHOMO_SECRET

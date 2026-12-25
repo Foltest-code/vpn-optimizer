@@ -1,3 +1,6 @@
+VPN Optimizer 3.1.5
+Проверены диагностика Telegram, формат отчёта 3.1.5 и обработка REALITY.
+
 VPN Optimizer 3.1.4
 База: 22e46831f8a4523b03fd8a1896f71c96dcfa97e4 (v3.0-mihomo).
 

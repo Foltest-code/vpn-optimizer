@@ -1,4 +1,10 @@
-# Установка VPN Optimizer 3.1.4
+# Установка VPN Optimizer 3.1.5
+
+## Обновление до 3.1.5
+
+С версии 3.1.4 обновите `/opt/etc/telegram-vpn-bot/bot.py` и
+`/opt/lib/vpn-optimizer/versions.py`. Перезапустите службу Telegram-бота
+один раз, если изменился код бота. Проверьте `/opt/bin/vpn-optimize.sh --version`.
 
 ## Обновление до 3.1.4
 
