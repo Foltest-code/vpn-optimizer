@@ -1,8 +1,11 @@
 Platform: Netcraze Hopper 4G+ NC-2312
-KeeneticOS: 5.01.C.6.0-1
-Kernel: Linux 4.9-ndm-5 aarch64
-Mihomo Meta v1.19.34 linux arm64 with go1.26.11 Wed Nov 11 06:48:46 UTC 2026
-XKeen: selected core mihomo; S05xkeen executable yes
+Verified: 2026-12-27
+NDMS: 5.2.2 Stable (5.02.C.2.0-1)
+Kernel: Linux 4.9-ndm-6 aarch64
+Mihomo Meta v1.19.36 linux arm64 with go1.26.12 Thu Dec 24 13:37:36 UTC 2026
+XKeen: 2.2 Stable; Mihomo in Hybrid mode
+VPN Optimizer: 3.1.5 (2df3c163c287e27d0875485a991aaa1f5035e1b2)
+Entware: internal UBIFS mounted at /opt
 
 Selected Entware package versions:
 busybox - 1.38.0-5
@@ -25,4 +28,4 @@ python3-light - 3.14.7-2
 python3-openssl - 3.14.7-2
 python3-urllib - 3.14.7-2
 tar - 1.35-2
-xkeen - 2.1
+xkeen - 2.2
