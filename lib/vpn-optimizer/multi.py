@@ -4,6 +4,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, contextmanager
 import csv
 from datetime import datetime
+import fcntl
+import io
 import ipaddress
 import json
 import math
@@ -261,15 +263,59 @@ def stats_rows(stamp, specs, caches, refresh, results):
         yield row(provider, "TOTAL", entries)
 
 
+@contextmanager
+def stats_lock():
+    """Serialize append and schema migration using an inode independent of the CSV."""
+    fd = os.open(STATS.with_suffix(".csv.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    with os.fdopen(fd, "rb") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        yield
+
+
+def stats_header():
+    try:
+        with STATS.open(encoding="utf-8", newline="") as stream:
+            header = tuple(next(csv.reader(stream), ()))
+    except FileNotFoundError:
+        header = ()
+    if header and (header[:len(STATS_HEADER)] != STATS_HEADER
+                   or len(header) != len(set(header))
+                   or (header != STATS_HEADER and header[len(STATS_HEADER)] != "record_type")):
+        raise ValueError("Unexpected provider statistics header")
+    return header
+
+
 def write_stats(stamp, specs, caches, refresh, results):
-    new = not STATS.exists() or STATS.stat().st_size == 0
-    with STATS.open("a", encoding="utf-8", newline="") as stream:
-        writer = csv.writer(stream)
-        if new:
+    rows = list(stats_rows(stamp, specs, caches, refresh, results))
+    with stats_lock():
+        header = stats_header()
+        # Keep installation-wide extensions empty in the nightly aggregates.
+        if header and header != STATS_HEADER:
+            rows = [(*row, "NIGHTLY", *("" for _ in header[len(STATS_HEADER) + 1:]))
+                    for row in rows]
+        append_stats(header, rows)
+
+
+def append_stats(header, rows):
+    """Append a uniform batch. The caller must hold stats_lock."""
+    with io.StringIO(newline="") as buffer:
+        writer = csv.writer(buffer)
+        if not header:
             writer.writerow(STATS_HEADER)
-        writer.writerows(stats_rows(stamp, specs, caches, refresh, results))
-        stream.flush()
-        os.fsync(stream.fileno())
+        for row in rows:
+            if len(row) != len(header or STATS_HEADER):
+                raise ValueError("Provider statistics row has the wrong width")
+            writer.writerow(row)
+        data = buffer.getvalue().encode("utf-8")
+    with STATS.open("ab", buffering=0) as stream:
+        start = stream.tell()
+        try:
+            if stream.write(data) != len(data):
+                raise OSError("Incomplete provider statistics write")
+            os.fsync(stream.fileno())
+        except OSError:
+            stream.truncate(start)
+            raise
 
 
 class Optimizer:

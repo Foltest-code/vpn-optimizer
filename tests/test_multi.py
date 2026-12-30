@@ -1,6 +1,7 @@
 import base64
 from collections import Counter
 from contextlib import nullcontext
+import csv
 import importlib.util
 import json
 import subprocess
@@ -251,6 +252,27 @@ class MultiTests(unittest.TestCase):
         self.assertEqual([total[k] for k in ("received", "duplicates", "incompatible", "unique_compatible",
                                             "checked", "working", "failed", "unchecked", "UNMEASURED")],
                          [6, 2, 1, 3, 2, 1, 1, 1, 1])
+
+    def test_nightly_stats_preserve_legacy_and_extended_schema(self):
+        with TemporaryDirectory() as root, patch.object(multi, "STATS", Path(root) / "stats.csv"):
+            multi.write_stats("old", [SPEC], {}, {}, {})
+            with multi.STATS.open(newline="") as stream:
+                header, *old_rows = list(csv.reader(stream))
+            self.assertEqual(header, list(multi.STATS_HEADER))
+            extended = [*header, "record_type", "cycle_id"]
+            experimental = [""] * len(header) + ["EXPERIMENT", "cycle"]
+            with multi.STATS.open("w", newline="") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(extended)
+                writer.writerows([*row, "NIGHTLY", ""] for row in old_rows)
+                writer.writerow(experimental)
+            multi.write_stats("new", [SPEC], {}, {}, {})
+            with multi.STATS.open(newline="") as stream:
+                self.assertEqual(
+                    list(csv.reader(stream)),
+                    [extended, *[[*row, "NIGHTLY", ""] for row in old_rows], experimental,
+                     *[["new", *row[1:], "NIGHTLY", ""] for row in old_rows]],
+                )
 
     def test_reserves_include_other_provider_and_keep_working_candidates(self):
         ranked = list("abcd")
