@@ -172,23 +172,67 @@ class MultiTests(unittest.TestCase):
                 multi.speed_provider_priority(raw, [SPEC])
         self.assertEqual(multi.speed_provider_priority("PremierVPN:3", [SPEC]), {"PremierVPN": 3})
 
-    def test_speed_measurements_use_independent_slots(self):
+    def test_speed_uses_one_slot_in_order_and_trace_keeps_independent_slots(self):
         optimizer = object.__new__(multi.Optimizer)
         optimizer.slots = list(range(multi.WORKERS))
         optimizer.pool = {identity: {"name": identity} for identity in optimizer.slots}
         results = {identity: {"speed": None} for identity in optimizer.pool}
-        started = Barrier(len(optimizer.slots), timeout=3)
+        samples, order = {}, []
 
         def via_test(name, slot, action):
-            self.assertIs(action, multi.download_speed)
-            started.wait()
-            return name + slot + 1
+            self.assertEqual(slot, 0)
+            order.append(name)
+            return action(name)
 
         optimizer.via_test = Mock(side_effect=via_test)
-        optimizer.measure_speed(list(optimizer.pool), results, parallel=True)
-        self.assertCountEqual([call.args[0] for call in optimizer.via_test.call_args_list], optimizer.pool.keys())
-        self.assertCountEqual([call.args[1] for call in optimizer.via_test.call_args_list], optimizer.slots)
+        with patch.object(multi, "speed_sample", side_effect=lambda proxy: {"mbps": proxy + 1}):
+            optimizer.measure_speed(list(optimizer.pool), results, samples)
+        self.assertEqual(order, list(optimizer.pool))
         self.assertTrue(all(result["speed"] for result in results.values()))
+        barrier = Barrier(len(optimizer.slots), timeout=3)
+
+        def check(name, slot, capture):
+            self.assertEqual(name, slot)
+            barrier.wait()
+            return {"ok": True}
+
+        optimizer.check = check
+        optimizer.diagnostic_logging = False
+        optimizer.historical_stats = True
+        optimizer.check_all(results)
+        self.assertTrue(all(result["ok"] for result in results.values()))
+
+    def test_dynamic_limit_and_quota_fallback(self):
+        names = [str(index) for index in range(25)]
+        pool = {name: {"provider": "PremierVPN", "providers": ["PremierVPN"]} for name in names}
+        with patch.object(multi, "log") as log:
+            for raw, limit in [(None, 12), ("", 12), ("-1", 12), ("no", 12),
+                               ("0", 0), ("12", 12), ("18", 18)]:
+                self.assertEqual(multi.speed_test_limit(raw), limit)
+                self.assertEqual(multi.speed_candidates(names, pool, {}, limit), names[:limit or None])
+            self.assertEqual(log.call_count, 3)
+        for limit in (0, 18):
+            self.assertEqual(multi.speed_provider_priority("premier:16", [SPEC], limit), {"PremierVPN": 16})
+        with self.assertRaisesRegex(ValueError, "лимит 12"):
+            multi.speed_provider_priority("premier:16", [SPEC], 12)
+
+    def test_speed_sample_keeps_partial_bytes_and_curl_diagnostics(self):
+        for rc, body, mbps, transfer, error in [
+            (0, b"200 5242880 2500000 2.1 0.01 0.2 0.3", 20.0, "full", None),
+            (28, b"200 1000000 100000 10.0 0.01 0.2 0.3", 0.8, "partial", "partial_timeout"),
+            (7, b"000 0 0 4.0 0 0 0", None, "failed", "curl_7"),
+            (0, b"502 234 1000 0.4 0.01 0.2 0.3", None, "failed", "http_error"),
+            (28, b"000 0 0 10.0 0 0 0", None, "failed", "timeout"),
+        ]:
+            with self.subTest(rc=rc, body=body), patch.object(multi, "curl",
+                    return_value=subprocess.CompletedProcess([], rc, stdout=body)) as curl:
+                sample = multi.speed_sample("http://127.0.0.1:9876")
+                self.assertEqual((sample["mbps"], sample["transfer"], sample.get("speed_error")),
+                                 (mbps, transfer, error))
+                self.assertEqual(sample["bytes_received"], int(body.split()[1]))
+                self.assertEqual(sample["curl_exit"], rc)
+                self.assertEqual(curl.call_args.args[1], multi.SPEED)
+                self.assertEqual(curl.call_args.args[-1], 10)
 
     def test_night_speed_priority_preserves_trace_and_ranking_and_reports_actual_samples(self):
         xeovo = {**SPEC, "id": "xeovo", "provider": "Xeovo"}
@@ -203,6 +247,7 @@ class MultiTests(unittest.TestCase):
                 optimizer = object.__new__(multi.Optimizer)
                 optimizer.config = {"SPEED_PROVIDER_PRIORITY": raw}
                 optimizer.specs = [SPEC, xeovo]
+                optimizer.caches = {}
                 optimizer.pool = names
                 optimizer.api = Mock()
                 optimizer.api.current.return_value = "nold"
@@ -219,16 +264,17 @@ class MultiTests(unittest.TestCase):
                 optimizer.save = Mock()
                 results = {identity: {"ok": True, "delay": delay, "speed": None, "at": 1}
                            for delay, identity in enumerate(names, 1)}
-                optimizer.check_all = Mock(side_effect=lambda output: output.update(results))
-                def measure(plan, output, *, parallel):
+                optimizer.check_all = Mock(side_effect=lambda output, checkpoint: output.update(results))
+                def measure(plan, output, samples, checkpoint):
                     self.assertEqual(plan, expected)
-                    self.assertEqual(parallel, raw == "premier:2,xeovo:1")
                     output["a"]["speed"] = 25
                     output["c"]["speed"] = 12
 
                 optimizer.measure_speed = Mock(side_effect=measure)
-                with patch.object(multi, "STATE", Path(root)), patch.object(multi, "log") as log:
+                with patch.object(multi, "STATE", Path(root)), patch.object(multi, "log") as log, \
+                        patch.object(multi, "STATS", Path(root) / "stats.csv"):
                     self.assertEqual(optimizer.optimize("normal", 1, "2026-12-21"), (True, False))
+                    self.assertFalse(multi.STATS.exists())
                 optimizer.check_all.assert_called_once()
                 self.assertEqual(optimizer.switch.call_args.args[0], "a")
                 self.assertEqual(optimizer.reserves, ["b", "c"])
@@ -273,6 +319,128 @@ class MultiTests(unittest.TestCase):
                     [extended, *[[*row, "NIGHTLY", ""] for row in old_rows], experimental,
                      *[["new", *row[1:], "NIGHTLY", ""] for row in old_rows]],
                 )
+
+    def test_nightly_details_switches_and_existing_experiment_share_schema(self):
+        with TemporaryDirectory() as root, patch.object(multi, "STATS", Path(root) / "stats.csv"):
+            first = providers.uri_record(SPEC, REALITY + "#Sweden")
+            second = providers.uri_record(SPEC, CDN + "#CDN%20Iran")
+            third = providers.uri_record(SPEC, REALITY.replace("example.com", "fail.example") + "#Failed")
+            fourth = providers.uri_record(SPEC, REALITY.replace("example.com", "skip.example") + "#Unchecked")
+            rows = [first, second, third, fourth]
+            ids = [row["id"] for row in rows]
+            optimizer = object.__new__(multi.Optimizer)
+            optimizer.specs = [SPEC]
+            optimizer.caches = {SPEC["id"]: {"records": rows, "total": len(rows)}}
+            optimizer.refresh_report = {SPEC["id"]: ("ok", "fresh")}
+            optimizer.cycle_id = "night-test"
+            optimizer.excluded_profiles = {ids[1]}
+            inventory = providers.inventory([SPEC], optimizer.caches)
+            optimizer.pool = {identity: items[0] for identity, items in inventory.items() if identity != ids[1]}
+            optimizer.reserves = []
+            optimizer.members = {}
+            optimizer.config = {"PROXY_URL": "loopback"}
+            optimizer.historical_stats = True
+            results = {ids[0]: {"ok": True, "delay": 25, "speed": 6},
+                       ids[2]: {"ok": False, "delay": 0, "speed": None, "trace_error": "trace_curl_28"},
+                       ids[3]: None}
+            samples = {ids[0]: {"resource": "CLOUDFLARE", "transfer": "partial", "bytes_received": 1000,
+                                "curl_exit": 28, "speed_error": "partial_timeout"}}
+            old_header = multi.STATS_HEADER + multi.EXPERIMENT_FIELDS
+            with multi.STATS.open("w", newline="") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(old_header)
+                for kind in ("NIGHTLY", "EXPERIMENT", "EXPERIMENT_DIRECT"):
+                    writer.writerow([kind if field == "record_type" else "previous" if field == "timestamp"
+                                     else "" for field in old_header])
+            with patch.object(multi, "excluded_names", return_value=[]):
+                optimizer.write_night_stats(1, results, samples, [ids[0]], 0, [ids[0]], ids[0], 10)
+                optimizer.write_night_stats(1, results, samples, [ids[0]], 0, [ids[0]], None, 11)
+            optimizer.api = Mock()
+            active, candidate = optimizer.pool[ids[0]]["name"], optimizer.pool[ids[2]]["name"]
+            optimizer.api.current.side_effect = [multi.server_id(candidate), multi.server_id(candidate),
+                                                 multi.server_id(active)]
+            with patch.object(multi, "trace", side_effect=[(True, 15), (False, 0)]):
+                self.assertTrue(optimizer.switch(candidate, active, "WATCHDOG", "active_trace_failed"))
+                self.assertFalse(optimizer.switch(candidate, active, "TELEGRAM", "manual_cached_switch"))
+                self.assertTrue(optimizer.switch(active, active, "NIGHTLY", "nightly"))
+            with multi.STATS.open(newline="") as stream:
+                reader = csv.DictReader(stream)
+                self.assertEqual(tuple(reader.fieldnames), multi.HISTORY_HEADER)
+                records = list(reader)
+            self.assertEqual([row["record_type"] for row in records[:3]],
+                             ["NIGHTLY", "EXPERIMENT", "EXPERIMENT_DIRECT"])
+            details = {row["profile_id"]: row for row in records
+                       if row["record_type"] == "NIGHTLY_DETAIL" and row["event"] == "SUCCESS"}
+            self.assertEqual(len(details), 4)
+            self.assertEqual([details[key]["profile_status"] for key in ids],
+                             ["checked", "excluded", "checked", "unchecked"])
+            self.assertEqual((details[ids[0]]["role"], details[ids[0]]["speed_queue"],
+                              details[ids[0]]["bytes_received"]), ("ACTIVE", "1", "1000"))
+            self.assertEqual(details[ids[2]]["error"], "trace_curl_28")
+            self.assertEqual(details[ids[3]]["mbps"], "")
+            self.assertTrue(all(not row["role"] for row in records if row["event"] == "FAILED"))
+            self.assertEqual([(row["switch_initiator"], row["switch_result"], row["error"])
+                              for row in records if row["record_type"] == "SWITCH"],
+                             [("WATCHDOG", "SUCCESS", ""), ("TELEGRAM", "FAILED", "trace_failed")])
+            for aggregates in (row for row in records if row["source"] == "TOTAL"):
+                self.assertEqual((aggregates["speed_selected"], aggregates["speed_limit"],
+                                  aggregates["payload_bytes"]), ("1", "0", "1000"))
+            self.assertNotIn(UUID, multi.STATS.read_text())
+            self.assertNotIn(PUBLIC, multi.STATS.read_text())
+            before = multi.STATS.read_bytes()
+            optimizer.historical_stats = False
+            optimizer.record_switch(active, candidate, "NIGHTLY", "nightly", "")
+            self.assertEqual(multi.STATS.read_bytes(), before)
+
+    def test_long_night_yields_to_watchdog_only_after_two_failed_checks(self):
+        optimizer = object.__new__(multi.Optimizer)
+        optimizer.config = {"PROXY_URL": "loopback"}
+        with patch.object(multi.time, "monotonic", side_effect=[0, 10, 70]), \
+                patch.object(multi.time, "sleep"), patch.object(multi, "log"), \
+                patch.object(multi, "trace", return_value=(False, 0)) as trace:
+            checkpoint = optimizer.work_checkpoint()
+            checkpoint()
+            trace.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, "work VPN failed"):
+                checkpoint()
+            self.assertEqual(trace.call_count, 2)
+
+    def test_unlimited_is_only_used_in_full_optimization(self):
+        names = [str(index) for index in range(20)]
+        for mode in ("normal", "--recheck"):
+            with self.subTest(mode=mode):
+                optimizer = object.__new__(multi.Optimizer)
+                optimizer.config = {"SPEED_TEST_LIMIT": "0"}
+                optimizer.specs = [SPEC]
+                optimizer.caches = {}
+                optimizer.pool = {name: {"name": name, "provider": "PremierVPN", "providers": ["PremierVPN"]}
+                                  for name in names}
+                optimizer.api = Mock()
+                optimizer.api.current.return_value = "norigin"
+                optimizer.history = {name: {"ok": True} for name in names}
+                optimizer.reserves = []
+                optimizer.state = {}
+                optimizer.refresh_report = {}
+                optimizer.historical_stats = True
+                optimizer.diagnostic_logging = False
+                optimizer.refresh = Mock()
+                optimizer.load_pool = Mock()
+                optimizer.restore_test = nullcontext
+                optimizer.switch = Mock(return_value=True)
+                optimizer.remember = Mock()
+                optimizer.save = Mock()
+                optimizer.write_report = Mock()
+                optimizer.write_night_stats = Mock()
+                optimizer.check = Mock(side_effect=lambda name, slot, capture=False: {
+                    "ok": name != "19", "delay": int(name) + 1, "speed": None})
+                optimizer.slots = [0, 1, 2, 3]
+                optimizer.measure_speed = Mock()
+                with patch.object(multi, "log"):
+                    self.assertEqual(optimizer.optimize(mode, 1, "2026-12-30"), (True, False))
+                full = mode == "normal"
+                self.assertEqual(optimizer.check.call_count, 20 if full else 12)
+                self.assertEqual(len(optimizer.measure_speed.call_args.args[0]), 19 if full else 12)
+                self.assertEqual(optimizer.write_night_stats.call_count, int(full))
 
     def test_reserves_include_other_provider_and_keep_working_candidates(self):
         ranked = list("abcd")
@@ -524,7 +692,8 @@ class MultiTests(unittest.TestCase):
         optimizer.switch = Mock(return_value=True)
         with patch.object(multi, "notify"):
             self.assertTrue(optimizer.refill("[PREMIER-M] Work", False, emergency=True))
-        optimizer.switch.assert_called_once_with("[XEOVO] Reserve", "[PREMIER-M] Work")
+        optimizer.switch.assert_called_once_with("[XEOVO] Reserve", "[PREMIER-M] Work",
+                                                 "WATCHDOG", "active_trace_failed")
         self.assertEqual(optimizer.reserves, ["[PREMIER-V] New"])
 
         optimizer.switch.reset_mock()

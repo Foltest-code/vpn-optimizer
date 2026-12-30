@@ -575,7 +575,7 @@ def speedcache_report_html(title="VPN Optimizer — speed-cache"):
         "skipped": "без обновления (recheck)" if run_kind == "recheck" else "неизвестно",
     }.get(refresh, "неизвестно")
 
-    multi_report = MULTI and meta.get("version") in ("3.1", "3.1.1", "3.1.2", "3.1.3", "3.1.4", "3.1.5")
+    multi_report = MULTI and meta.get("version") in ("3.1", "3.1.1", "3.1.2", "3.1.3", "3.1.4", "3.1.5", "3.1.6")
     if multi_report:
         refresh_text = refresh
     routing_text = "без изменений" if meta.get("routing") == "unchanged" else "—"
@@ -636,8 +636,53 @@ def send_speedcache(chat_id, title="VPN Optimizer — speed-cache"):
     send_message(chat_id, report, parse_mode="HTML")
 
 
+def nightly_report_html(summary):
+    providers = summary["providers"]
+    lines = ["<b>🌙 Ночная оптимизация</b>", html.escape(summary["finished"]), "", "<b>📥 Подписки</b>"]
+    for name, info in providers.items():
+        status = [label for key, label in (("fresh", "✅"), ("cached", "кеш"), ("missing", "нет данных"))
+                  if info[key]]
+        lines.append(f"{html.escape(name)} — {info['received']} {' · '.join(status)}")
+    lines += ["", "<b>🔍 Работоспособность</b>"]
+    for name, info in providers.items():
+        checked, working = info["checked"], info["working"]
+        rate = f" ({working / checked:.0%})" if checked else ""
+        lines.append(f"{html.escape(name)} — {working}/{checked}{rate}")
+    limit = summary["limit"]
+    policy = f"до {limit} кандидатов" if limit else "все рабочие"
+    lines += ["", f"<b>🚀 Speed Test — {policy}</b>"]
+    if summary["priority"]:
+        quotas = ", ".join(f"{name} {number}" for name, number in summary["priority"].items())
+        lines.append(html.escape(("Начальная очередь · " if not limit else "Квоты · ") + quotas))
+    elif summary["invalid_priority"]:
+        lines.append("Квоты отклонены, применяется обычный отбор")
+    for name, info in providers.items():
+        counts = info["speed"]
+        values = "  ".join(f"{symbol} {counts[key]}" for symbol, key in (
+            ("🟢", "GOOD"), ("🟡", "RESERVE"), ("🔴", "SLOW"), ("⚪", "UNMEASURED")))
+        lines.append(f"{html.escape(name)} · {values}")
+    active = summary["active"]
+    name = " · ".join(part for part in (active["provider"], active["name"]) if part)
+    speed = (f"{active['speed']:.1f} Мбит/с".replace(".", ",") if active["speed"] is not None
+             else "скорость не определена")
+    lines += ["", "<b>⭐ Активный сервер</b>", html.escape(name), f"{speed} · {active['delay']} мс"]
+    reserves = summary["reserves"]
+    lines += ["", f"<b>🛡 Резервы — {sum(reserves.values())}</b>"]
+    lines.extend(f"{html.escape(name)} — {count}" for name, count in reserves.items())
+    planned, attempted, measured = (summary[key] for key in ("planned", "attempted", "measured"))
+    tests = f"📊 Замеров — {measured}" if planned == attempted == measured else (
+        f"📊 В очереди — {planned} · запущено — {attempted} · со скоростью — {measured}")
+    received = f"{summary['bytes'] / 1024**2:.1f}".replace(".", ",")
+    minutes, seconds = divmod(summary["duration"], 60)
+    lines += ["", tests, f"📦 Получено Speed Test — {received} МиБ",
+              f"⏱ Оптимизация — {minutes} мин {seconds:02d} с"]
+    return "\n".join(lines)
+
+
 def notify_nightly_report():
-    report = speedcache_report_html("VPN Optimizer — ночная оптимизация завершена")
+    summary = json.loads(os.environ.get("VPN_OPTIMIZER_NIGHT_REPORT", "{}"))
+    report = (nightly_report_html(summary) if summary else
+              speedcache_report_html("VPN Optimizer — ночная оптимизация завершена"))
 
     if report is None:
         return notify_allowed_users(

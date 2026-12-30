@@ -1,9 +1,9 @@
 """VPN Optimizer multi-provider scheduling, benchmarking and recovery."""
-from collections import Counter, deque
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import Counter
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager
 import csv
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import fcntl
 import io
 import ipaddress
@@ -15,12 +15,14 @@ import re
 import signal
 import subprocess
 import sys
+from tempfile import NamedTemporaryFile
+from threading import Event
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from common import load_config
 from mihomo import Mihomo, atomic_write, excluded_names, server_id, server_name
-from providers import (STATE, SOURCE_DIR, IO_ERRORS, MLKEM_SUFFIX, RefreshError, cache_path,
+from providers import (STATE, SOURCE_DIR, IO_ERRORS, MLKEM_SUFFIX, RefreshError, cache_path, content_hash,
                        download, inventory,
                        load_json, local_name, parse_feed, provider_tag, render, runtime_path,
                        save_json, sources, unique, uri_frame)
@@ -38,12 +40,29 @@ LOCKS = Path("/tmp/vpn-optimize.lock"), Path("/tmp/vpn-watchdog.lock")
 HOUR = 3600
 RESERVES = 3
 SPEED_LIMIT = 12
+SPEED_BYTES = 5242880
+MSK = timezone(timedelta(hours=3))
 DAY_SEARCH_LIMIT = 32
 WORKERS = 4
 CLASSES = ("GOOD", "RESERVE", "SLOW", "UNMEASURED")
 STATS_HEADER = ("timestamp", "provider", "source", "refresh_result", "subscription",
                 "received", "duplicates", "incompatible", "unique_compatible", "checked",
                 "working", "failed", "unchecked", *CLASSES)
+EXPERIMENT_FIELDS = (
+    "record_type", "cycle_id", "profile_name", "profile_id", "endpoint_id", "country",
+    "protocol", "transport", "security", "cdn_iran", "mlkem768", "profile_status",
+    "probe", "trace_result", "trace_ms", "resource", "http_status", "curl_exit",
+    "bytes_received", "bytes_expected", "connect_s", "tls_s", "ttfb_s", "total_s",
+    "mbps", "transfer", "speed_category", "error", "event", "duration_s", "payload_bytes",
+    "mihomo_rx_bytes", "mihomo_tx_bytes", "wan_rx_bytes", "wan_tx_bytes", "peak_rss_kib",
+    "min_available_kib", "cpu_seconds", "cpu_avg_pct",
+)
+NIGHT_FIELDS = (
+    "speed_limit", "speed_selected", "speed_attempted", "speed_measured", "speed_queue",
+    "speed_error", "rank", "role", "previous_provider", "previous_profile_name",
+    "previous_profile_id", "switch_initiator", "switch_reason", "switch_result",
+)
+HISTORY_HEADER = STATS_HEADER + EXPERIMENT_FIELDS + NIGHT_FIELDS
 
 
 class Busy(Exception):
@@ -72,13 +91,14 @@ def log(message):
         print(f"{datetime.now().astimezone().isoformat(timespec='seconds')} MULTI: {message}", file=stream)
 
 
-def notify(*arguments, retained=False, details=''):
+def notify(*arguments, retained=False, details="", report=None):
     if not os.access(BOT, os.X_OK):
         return
     try:
         result = subprocess.run([str(BOT), *arguments],
                                 env={**os.environ, "VPN_OPTIMIZER_CATALOG_RETAINED": str(int(retained)),
-                                     "VPN_OPTIMIZER_NIGHT_DETAILS": details},
+                                     "VPN_OPTIMIZER_NIGHT_DETAILS": details,
+                                     "VPN_OPTIMIZER_NIGHT_REPORT": json.dumps(report or {}, ensure_ascii=False)},
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=95)
         if result.returncode:
             log("Telegram notification failed")
@@ -142,25 +162,68 @@ def curl(proxy, url, output, fmt, limit, *, max_size=None):
     return subprocess.run([*cmd, url], capture_output=True, timeout=limit + 3)
 
 
-def trace(proxy):
+def trace(proxy, diagnostics=None):
     result = curl(proxy, TRACE, "-", "\n%{http_code} %{time_starttransfer}", 7, max_size=4096)
     body, _, metadata = result.stdout.rpartition(b"\n")
     if result.returncode or not metadata.startswith(b"200 ") or not parse_trace(body):
+        if diagnostics is not None:
+            code = metadata.split()[:1]
+            if result.returncode:
+                diagnostics["trace_error"] = f"trace_curl_{result.returncode}"
+            elif code and re.fullmatch(rb"[1-5][0-9]{2}", code[0]) and code[0] != b"200":
+                diagnostics["trace_error"] = "trace_http_" + code[0].decode()
+            else:
+                diagnostics["trace_error"] = "trace_invalid_response"
         return False, 0
     return True, max(1, round(float(metadata.split()[1]) * 1000))
 
 
 def download_speed(proxy):
-    result = curl(proxy, SPEED, os.devnull, "%{http_code} %{size_download} %{speed_download}", 10)
+    return speed_sample(proxy)["mbps"]
+
+
+def speed_sample(proxy):
+    fields = ("http_status", "bytes_received", "speed_download", "total_s",
+              "connect_s", "tls_s", "ttfb_s")
+    fmt = " ".join("%{" + field + "}" for field in (
+        "http_code", "size_download", "speed_download", "time_total",
+        "time_connect", "time_appconnect", "time_starttransfer"))
+    sample = {"bytes_expected": SPEED_BYTES, "mbps": None, "transfer": "failed", "resource": "CLOUDFLARE"}
     try:
-        code, size, speed = result.stdout.split()
-        if result.returncode in (0, 28) and code == b"200" and float(size) > 0:
-            value = float(speed) * 8 / 1_000_000
-            if math.isfinite(value) and value > 0:
-                return value
-    except ValueError:
-        pass
-    return None
+        result = curl(proxy, SPEED, os.devnull, fmt, 10)
+    except subprocess.TimeoutExpired:
+        return {**sample, "speed_error": "process_timeout"}
+    except OSError:
+        return {**sample, "speed_error": "curl_unavailable"}
+    rc = sample["curl_exit"] = result.returncode
+    try:
+        code, size, speed, *times = result.stdout.decode("ascii").split()
+        if len(times) != 4 or not re.fullmatch(r"\d{3}", code):
+            raise ValueError
+        size, speed = int(size), float(speed) * 8 / 1_000_000
+        if size < 0 or any(not re.fullmatch(r"\d+(?:\.\d+)?", value) for value in times):
+            raise ValueError
+    except (ValueError, UnicodeError):
+        return {**sample, "speed_error": "invalid_curl_metadata"}
+    sample.update(zip(fields, (code, size, speed, *times)))
+    sample.pop("speed_download")
+    if rc in (0, 28) and code == "200" and size > 0 and math.isfinite(speed) and speed > 0:
+        sample["mbps"] = speed
+    if code == "200" and size == SPEED_BYTES and rc == 0:
+        sample["transfer"] = "full"
+    elif code == "200" and 0 < size < SPEED_BYTES:
+        sample["transfer"] = "partial"
+    if rc == 28:
+        sample["speed_error"] = "partial_timeout" if sample["transfer"] == "partial" else "timeout"
+    elif code not in ("000", "200"):
+        sample["speed_error"] = "http_error"
+    elif rc:
+        sample["speed_error"] = f"curl_{rc}"
+    elif sample["mbps"] is None:
+        sample["speed_error"] = "no_speed"
+    elif sample["transfer"] != "full":
+        sample["speed_error"] = "unexpected_size"
+    return sample
 
 
 def category(speed):
@@ -174,6 +237,68 @@ def category(speed):
 def excluded_identities(names):
     return {name.rpartition(" ")[2] for name in names
             if re.fullmatch(r"[a-f0-9]{64}", name.rpartition(" ")[2])}
+
+
+def manually_excluded(row, names, identities):
+    return row["id"] in identities or row["name"] in names or row["label"] in names
+
+
+def safe_profile_name(label, private=()):
+    if (not isinstance(label, str) or len(label) > 100
+            or re.search(r"://|[@?=]|[\w+/]{24,}|[a-f0-9]{8}-[a-f0-9]{4}-", label, re.I)
+            or any(isinstance(value, str) and value and (value == label.strip()
+                   or (len(value) > 3 and value in label)) for value in private)):
+        return ""
+    label = "".join(char for char in label if char.isprintable()).strip()
+    return "'" + label if label.startswith(("-", "+")) else label
+
+
+def profile_fields(row):
+    node = row.get("node", {})
+    protocol = row["protocol"]
+    network = node.get("network") or {"hysteria2": "quic", "tuic": "quic", "wireguard": "udp"}.get(protocol, "tcp")
+    reality = node.get("reality-opts") or {}
+    security = "reality" if reality else "tls" if node.get("tls") or protocol in ("hysteria2", "tuic", "trojan") else "none"
+    mlkem = reality.get("support-x25519mlkem768", False)
+    host, port = node.get("server"), node.get("port")
+    private = [value for key, value in (*node.items(), *reality.items())
+               if re.search(r"key|password|uuid|token|auth|short-id", key)]
+    if "uri" in row:
+        uri = urlsplit(row["uri"])
+        query = {key.lower(): values[0] for key, values in parse_qs(uri.query).items()}
+        host, port = uri.hostname, uri.port
+        network, security = query.get("type", network), query.get("security", security)
+        mlkem = row.get("mlkem", query.get("support-x25519mlkem768", "").lower() in ("true", "1", "t"))
+        private.extend((unquote(uri.username or ""), unquote(uri.password or ""), query.get("pbk"), query.get("sid")))
+        if protocol == "vmess" and "@" not in row["uri"]:
+            _, _, settings, _ = uri_frame(row["uri"])
+            host, port = settings["add"], settings["port"]
+            network, security = settings.get("net") or network, settings.get("tls") or security
+            private.append(settings["id"])
+        if protocol == "ssr":
+            _, _, _, (_, address) = uri_frame(row["uri"])
+            host, port, *_ = address.split(":")
+    label = safe_profile_name(row["label"], private)
+    flag = re.search(r"[\U0001f1e6-\U0001f1ff]{2}", label)
+    country = "".join(chr(ord(char) - 0x1F1E6 + ord("A")) for char in flag[0]) if flag else ""
+    for name, code in (("Denmark", "DK"), ("Turkey", "TR")):
+        if re.search(rf"\b{name}\b", label, re.I):
+            country = code
+            break
+    cdn = protocol == "vless" and network == "ws" and security == "tls" and re.search(r"\bCDN\s+Iran\b", label, re.I)
+    endpoint = content_hash([host.lower().rstrip("."), int(port)]) if host and port else row["anchor"]
+    return {"profile_name": label, "profile_id": row["id"], "endpoint_id": endpoint, "country": country,
+            "protocol": protocol, "transport": network if network in (
+                "tcp", "ws", "xhttp", "grpc", "http", "h2", "quic", "udp", "httpupgrade", "kcp") else "",
+            "security": security if security in ("none", "tls", "reality") else "",
+            "cdn_iran": int(bool(cdn)), "mlkem768": int(bool(mlkem))}
+
+
+def public_profile(row):
+    try:
+        return profile_fields(row)
+    except (ValueError, TypeError, KeyError):
+        return {"profile_id": row.get("id", ""), "endpoint_id": row.get("anchor", ""), "protocol": row.get("protocol", "")}
 
 
 def quality(outcome):
@@ -193,7 +318,19 @@ def reserve_pool(ranked, active, provenance):
     return (chosen + [item for item in alternatives if item not in chosen])[:RESERVES]
 
 
-def speed_provider_priority(raw, specs):
+def speed_test_limit(raw):
+    if raw is None:
+        return SPEED_LIMIT
+    try:
+        if re.fullmatch(r"[0-9]+", raw):
+            return int(raw)
+    except ValueError:
+        pass
+    log("SPEED_TEST_LIMIT: ожидается неотрицательное целое число. Используется лимит 12.")
+    return SPEED_LIMIT
+
+
+def speed_provider_priority(raw, specs, limit=SPEED_LIMIT):
     if raw is None:
         return {}
     if raw.startswith('"') and raw.endswith('"'):
@@ -203,19 +340,22 @@ def speed_provider_priority(raw, specs):
     providers.setdefault("premier", providers["premiervpn"])
     priority = {}
     for entry in raw.split(","):
-        match = re.fullmatch(r"([A-Za-z0-9_-]+):([1-9][0-9]?)", entry.strip())
+        match = re.fullmatch(r"([A-Za-z0-9_-]+):([1-9][0-9]*)", entry.strip())
         if match is None:
             raise ValueError("ожидается список провайдер:квота")
         provider = providers.get(match[1].lower())
         if provider is None or provider in priority:
             raise ValueError("неизвестный или повторяющийся провайдер")
-        priority[provider] = int(match[2])
-    if sum(priority.values()) > SPEED_LIMIT:
-        raise ValueError(f"сумма квот превышает {SPEED_LIMIT}")
+        try:
+            priority[provider] = int(match[2])
+        except ValueError:
+            raise ValueError("некорректное число в квоте") from None
+    if limit and sum(priority.values()) > limit:
+        raise ValueError(f"сумма квот превышает лимит {limit}")
     return priority
 
 
-def speed_candidates(best_latency, pool, priority):
+def speed_candidates(best_latency, pool, priority, limit=SPEED_LIMIT):
     if priority:
         selected = {}
         for provider, quota in priority.items():
@@ -231,7 +371,8 @@ def speed_candidates(best_latency, pool, priority):
             for provider in pool[identity]["providers"]:
                 first_by_provider.setdefault(provider, identity)
         selected = dict.fromkeys(first_by_provider.values())
-    return list(dict.fromkeys([*selected, *best_latency]))[:SPEED_LIMIT]
+    queue = list(dict.fromkeys([*selected, *best_latency]))
+    return queue[:limit] if limit else queue
 
 
 def stats_rows(stamp, specs, caches, refresh, results):
@@ -307,15 +448,71 @@ def append_stats(header, rows):
                 raise ValueError("Provider statistics row has the wrong width")
             writer.writerow(row)
         data = buffer.getvalue().encode("utf-8")
-    with STATS.open("ab", buffering=0) as stream:
+    with STATS.open("a+b", buffering=0) as stream:
         start = stream.tell()
+        if start and os.pread(stream.fileno(), 1, start - 1) != b"\n":
+            raise ValueError("Provider statistics end in an incomplete record")
         try:
             if stream.write(data) != len(data):
                 raise OSError("Incomplete provider statistics write")
             os.fsync(stream.fileno())
-        except OSError:
+        except BaseException:
             stream.truncate(start)
+            os.fsync(stream.fileno())
             raise
+
+
+def ensure_stats_schema():
+    """Return the complete schema, preserving an existing installation's column order."""
+    current = stats_header()
+    base = current or STATS_HEADER
+    header = base + tuple(field for field in HISTORY_HEADER if field not in base)
+    if current == header:
+        return header
+    with NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=STATS.parent,
+                            delete=False) as output:
+        staged = Path(output.name)
+        try:
+            writer = csv.writer(output)
+            writer.writerow(header)
+            if current:
+                with STATS.open(encoding="utf-8", newline="") as stream:
+                    reader = csv.reader(stream, strict=True)
+                    next(reader)
+                    for row in reader:
+                        if len(row) != len(current):
+                            raise ValueError("Existing provider statistics have a mismatched row")
+                        padding = [""] * (len(header) - len(current))
+                        if current == STATS_HEADER:
+                            padding[0] = "NIGHTLY"
+                        writer.writerow([*row, *padding])
+            output.flush()
+            os.fsync(output.fileno())
+            output.close()
+            os.replace(staged, STATS)
+        finally:
+            staged.unlink(missing_ok=True)
+    return header
+
+
+def persist_records(records):
+    try:
+        with stats_lock():
+            header = ensure_stats_schema()
+            append_stats(header, ([row.get(key, "") for key in header] for row in records))
+    except (OSError, ValueError, csv.Error) as error:
+        stats_error(error)
+
+
+def stats_error(error):
+    try:
+        log(f"provider statistics write failed ({type(error).__name__})")
+    except OSError:
+        pass
+
+
+def stamp_msk(epoch):
+    return datetime.fromtimestamp(epoch, MSK).isoformat(timespec="seconds")
 
 
 class Optimizer:
@@ -335,6 +532,9 @@ class Optimizer:
         self.refresh_report = {}
         self.refresh_details = {}
         self.speed_summary = {}
+        self.night_report = {}
+        self.cycle_id = ""
+        self.excluded_profiles = set()
 
     def save(self):
         save_json(HISTORY, self.state)
@@ -372,8 +572,15 @@ class Optimizer:
                 else:
                     atomic_write(path, previous_data)
                     self.api.reload_provider(tag)
-                if self.api.current() != active:
-                    self.api.select(active)
+                previous = self.api.current()
+                if previous != active:
+                    error = "restore_failed"
+                    try:
+                        self.api.select(active)
+                        error = ""
+                    finally:
+                        self.record_switch(server_name(previous), server_name(active), "REFRESH",
+                                           "restore_after_provider_reload", error)
             raise
         if not self.historical_stats and not pinned:
             try:
@@ -473,8 +680,7 @@ class Optimizer:
                 if row["name"] in live[row["source"]]:
                     members[row["name"]] = {k: row[k] for k in ("label", "provider", "protocol", "id")}
             usable = [row for row in records if row["name"] in live[row["source"]]
-                      and identity not in excluded_ids and row["label"] not in excluded
-                      and row["name"] not in excluded]
+                      and not manually_excluded(row, excluded, excluded_ids)]
             if usable:
                 preferred = next((row for row in usable if row["name"] == current), usable[0])
                 eligible[identity] = {**preferred,
@@ -496,6 +702,11 @@ class Optimizer:
             save_json(MEMBERS, members)
             self.members = members
         self.pool = eligible
+        live_profiles = {identity: [row for row in rows if row["name"] in live[row["source"]]]
+                         for identity, rows in profiles.items()}
+        self.excluded_profiles = {identity for identity, rows in profiles.items()
+                                  if all(manually_excluded(row, excluded, excluded_ids)
+                                         for row in (live_profiles[identity] or rows))}
         if not self.historical_stats:
             retained = profiles.keys() | {members[name]["id"] for name in (current, *self.reserves)
                                            if name in members}
@@ -529,10 +740,12 @@ class Optimizer:
             raise RuntimeError("TEST selector changed during request")
         return result
 
-    def check(self, name, slot):
+    def check(self, name, slot, capture=False):
+        diagnostics = {}
         try:
-            ok, delay = self.via_test(name, slot, trace)
-            return {"ok": ok, "delay": delay, "at": int(time.time()), "speed": None}
+            action = (lambda proxy: trace(proxy, diagnostics)) if capture else trace
+            ok, delay = self.via_test(name, slot, action)
+            return {"ok": ok, "delay": delay, "at": int(time.time()), "speed": None, **diagnostics}
         except IO_ERRORS:
             return None
 
@@ -541,69 +754,142 @@ class Optimizer:
             last_working = (outcome["at"] if outcome["ok"]
                             else self.history.get(identity, {}).get("last_working"))
             record = {**outcome, "last_working": last_working}
+            record.pop("trace_error", None)
             if self.historical_stats:
                 row = self.pool[identity]
                 record.update(anchor=row["anchor"], label=row["label"])
             self.history[identity] = record
 
-    def check_all(self, results):
+    def check_all(self, results, checkpoint=None):
         identities = list(self.pool)
+        halt = Event()
+
         def check_lane(slot, work):
             for count, identity in enumerate(work, 1):
-                results[identity] = self.check(self.pool[identity]["name"], slot)
+                if halt.is_set():
+                    return
+                results[identity] = self.check(self.pool[identity]["name"], slot, self.historical_stats)
                 if self.diagnostic_logging and count % 50 == 0:
                     log(f"{slot[0]}: checked {count}/{len(work)}")
-        with ThreadPoolExecutor(max_workers=len(self.slots)) as executor:
-            for task in as_completed([executor.submit(check_lane, slot, identities[index::len(self.slots)])
-                                      for index, slot in enumerate(self.slots)]):
-                task.result()
 
-    def switch(self, candidate, current):
+        with ThreadPoolExecutor(max_workers=len(self.slots)) as executor:
+            pending = {executor.submit(check_lane, slot, identities[index::len(self.slots)])
+                       for index, slot in enumerate(self.slots)}
+            try:
+                while pending:
+                    done, pending = wait(pending, timeout=10, return_when=FIRST_COMPLETED)
+                    for task in done:
+                        task.result()
+                    if checkpoint and pending:
+                        checkpoint()
+            finally:
+                halt.set()
+
+    def switch_profile(self, name):
+        member = self.members.get(name, {})
+        identity = member.get("id") or name.rpartition(" ")[2]
+        if not re.fullmatch(r"[a-f0-9]{64}", identity):
+            identity = content_hash(["work-selector", name])
+        row = self.pool.get(identity)
+        label = safe_profile_name(member.get("label", name))
+        if row:
+            label = public_profile(row).get("profile_name", "")
+        return member.get("provider", "") or (row["provider"] if row else ""), label, identity
+
+    def record_switch(self, current, candidate, initiator, reason, error):
+        if candidate == current:
+            return
+        if not self.historical_stats:
+            return
+        try:
+            previous_provider, previous_label, previous_id = self.switch_profile(current)
+            provider, label, identity = self.switch_profile(candidate)
+            if previous_id == identity:
+                return
+            persist_records([{"timestamp": stamp_msk(time.time()), "provider": provider, "source": "WORK",
+                              "record_type": "SWITCH", "cycle_id": self.cycle_id,
+                              "profile_name": label, "profile_id": identity,
+                              "previous_provider": previous_provider, "previous_profile_name": previous_label,
+                              "previous_profile_id": previous_id, "switch_initiator": initiator,
+                              "switch_reason": reason, "switch_result": "FAILED" if error else "SUCCESS",
+                              "error": error}])
+        except (ValueError, TypeError, KeyError):
+            pass
+
+    def switch(self, candidate, current, initiator, reason):
         if candidate == current:
             return True
+        error = "selector_error"
         try:
-            self.api.select(server_id(candidate))
-            if self.api.current() == server_id(candidate) and trace(self.config["PROXY_URL"])[0]:
-                return True
-        except IO_ERRORS:
-            pass
-        self.api.select(server_id(current))
-        if self.api.current() != server_id(current):
-            raise RuntimeError("Could not restore the work selector")
-        return False
-
-    def measure_speed(self, plan, results, *, parallel):
-        def measure(identity, slot):
             try:
-                results[identity]["speed"] = self.via_test(self.pool[identity]["name"], slot, download_speed)
+                self.api.select(server_id(candidate))
+                if self.api.current() == server_id(candidate):
+                    error = "trace_failed"
+                    if trace(self.config["PROXY_URL"])[0]:
+                        error = ""
+                        return True
             except IO_ERRORS:
                 pass
+            try:
+                self.api.select(server_id(current))
+                if self.api.current() != server_id(current):
+                    raise RuntimeError("Could not restore the work selector")
+            except IO_ERRORS:
+                error = "restore_failed"
+                raise
+            return False
+        finally:
+            self.record_switch(current, candidate, initiator, reason, error)
 
-        if not parallel:
-            for identity in plan:
-                measure(identity, self.slots[0])
-            return
+    def measure_speed(self, plan, results, samples, checkpoint=None):
+        for identity in plan:
+            if checkpoint:
+                checkpoint()
+            sample = {}
 
-        queue = deque(plan)
+            def measure(proxy):
+                sample.update(speed_sample(proxy))
+                return sample["mbps"]
 
-        def measure_lane(slot):
-            while True:
-                try:
-                    identity = queue.popleft()
-                except IndexError:
-                    return
-                measure(identity, slot)
+            try:
+                results[identity]["speed"] = self.via_test(self.pool[identity]["name"], self.slots[0], measure)
+            except IO_ERRORS:
+                sample["speed_error"] = "test_selector_error"
+            samples[identity] = sample
 
-        with ThreadPoolExecutor(max_workers=len(self.slots)) as executor:
-            for task in as_completed([executor.submit(measure_lane, slot) for slot in self.slots]):
-                task.result()
+    def work_checkpoint(self):
+        # Only the work listener is probed. Keep the existing locks until all TEST
+        # workers finish, then let the regular watchdog handle a confirmed outage.
+        next_check = time.monotonic() + 60
+
+        def check():
+            nonlocal next_check
+            if time.monotonic() < next_check:
+                return
+            proxy = self.config["PROXY_URL"]
+            if not trace(proxy)[0]:
+                time.sleep(2)
+                if not trace(proxy)[0]:
+                    log("nightly: work probe failed twice; yielding to watchdog")
+                    raise RuntimeError("work VPN failed during benchmarking")
+            next_check = time.monotonic() + 60
+
+        return check
 
     def optimize(self, mode, started, date):
         full = mode != "--recheck"
-        results = {}
+        beginning = time.monotonic()
+        results, samples = {}, {}
+        speed_plan, ranked, priority = [], [], {}
+        limit = speed_test_limit(self.config.get("SPEED_TEST_LIMIT")) if full else SPEED_LIMIT
+        invalid_priority = False
+        selected = None
+        completed = False
         run_kind = {"--force": "force", "--recheck": "recheck"}.get(mode, "nightly")
-        origin = server_name(self.api.current())
+        self.cycle_id = f"{run_kind}-{int(started)}-{time.time_ns() % 1_000_000_000:09d}" if full else ""
+        checkpoint = self.work_checkpoint() if full else None
         try:
+            origin = server_name(self.api.current())
             if full:
                 self.refresh()
             else:
@@ -612,7 +898,7 @@ class Optimizer:
                 log(f"{run_kind}: {len(self.pool)} unique candidates")
             with self.restore_test():
                 if full:
-                    self.check_all(results)
+                    self.check_all(results, checkpoint)
                 else:
                     ordered = sorted((identity for identity in self.pool if identity in self.history
                                       and self.history[identity]["ok"]),
@@ -621,16 +907,14 @@ class Optimizer:
                         results[identity] = self.check(self.pool[identity]["name"], self.slots[0])
                 working = [identity for identity, result in results.items() if result and result["ok"]]
                 best_latency = sorted(working, key=lambda identity: results[identity]["delay"])
-                priority = {}
-                invalid_priority = False
                 if full:
                     try:
-                        priority = speed_provider_priority(self.config.get("SPEED_PROVIDER_PRIORITY"), self.specs)
+                        priority = speed_provider_priority(self.config.get("SPEED_PROVIDER_PRIORITY"), self.specs, limit)
                     except ValueError as error:
                         invalid_priority = True
                         log(f"SPEED_PROVIDER_PRIORITY: {error}. Используется прежний отбор.")
-                speed_plan = speed_candidates(best_latency, self.pool, priority)
-                self.measure_speed(speed_plan, results, parallel=bool(priority))
+                speed_plan = speed_candidates(best_latency, self.pool, priority, limit)
+                self.measure_speed(speed_plan, results, samples, checkpoint)
                 if full:
                     self.speed_summary = self.summarize_speed(speed_plan, results, priority, invalid_priority)
             for identity, result in results.items():
@@ -640,7 +924,9 @@ class Optimizer:
             ranked = sorted(working, key=lambda identity: (*quality(results[identity]), identity))
             if any(result is None for result in results.values()) and full:
                 log("some candidates were unverified due to TEST/API errors")
-            selected = next((identity for identity in ranked if self.switch(self.pool[identity]["name"], origin)), None)
+            initiator = "NIGHTLY" if mode == "normal" else "TELEGRAM" if mode == "--recheck" else "OPTIMIZER"
+            selected = next((identity for identity in ranked if self.switch(
+                self.pool[identity]["name"], origin, initiator, run_kind)), None)
             if selected is None:
                 self.save()
                 return False, False
@@ -658,13 +944,114 @@ class Optimizer:
             retained = False
             if full and self.config.get("CATALOG_ENABLED") == "1":
                 retained = not self.publish(date, ranked, results, selected, run_kind)
+            completed = True
             log(f"{run_kind}: {len(working)}/{len(self.pool)} working, {len(self.reserves)} reserves, "
                 f"{len(speed_plan)} speed samples, elapsed {int(time.time()) - started}s")
             return True, retained
         finally:
+            duration = round(time.monotonic() - beginning, 2)
             if full and self.historical_stats:
-                write_stats(datetime.fromtimestamp(started).astimezone().isoformat(timespec="seconds"),
-                            self.specs, self.caches, self.refresh_report, results)
+                try:
+                    self.write_night_stats(started, results, samples, speed_plan, limit, ranked,
+                                           selected if completed else None, duration)
+                except (OSError, ValueError, TypeError, KeyError) as error:
+                    stats_error(error)
+            if full and completed:
+                self.night_report = self.night_metrics(results, samples, speed_plan, limit, priority,
+                                                       invalid_priority, selected, duration)
+
+    def write_night_stats(self, started, results, samples, plan, limit, ranked, selected, duration):
+        stamp = stamp_msk(started)
+        event = "SUCCESS" if selected is not None else "FAILED"
+        metrics = {}
+        queued = {identity: number for number, identity in enumerate(plan, 1)}
+        for identity in plan:
+            row = self.pool[identity]
+            sample = samples.get(identity, {})
+            for source in (row["source"], "TOTAL"):
+                counts = metrics.setdefault((row["provider"], source), Counter())
+                counts["speed_selected"] += 1
+                counts["speed_measured"] += int(results[identity].get("speed") is not None)
+                counts["speed_attempted"] += int("resource" in sample)
+                counts["payload_bytes"] += sample.get("bytes_received", 0)
+        records = []
+        for values in stats_rows(stamp, self.specs, self.caches, self.refresh_report, results):
+            record = dict(zip(STATS_HEADER, values))
+            counters = metrics.get((record["provider"], record["source"]), {})
+            record.update({key: counters.get(key, 0) for key in (
+                "speed_selected", "speed_measured", "speed_attempted", "payload_bytes")})
+            record.update(record_type="NIGHTLY", cycle_id=self.cycle_id, speed_limit=limit,
+                          duration_s=duration, event=event)
+            records.append(record)
+
+        ranks = {identity: number for number, identity in enumerate(ranked, 1)}
+        roles = {name: f"RESERVE_{index}" for index, name in enumerate(self.reserves, 1)} if selected else {}
+        excluded = set(excluded_names())
+        excluded_ids = excluded_identities(excluded)
+        for identity, aliases in inventory(self.specs, self.caches).items():
+            row = self.pool.get(identity, aliases[0])
+            record = dict(timestamp=stamp, provider=row["provider"],
+                          source="+".join(sorted({item["source"] for item in aliases})),
+                          record_type="NIGHTLY_DETAIL", cycle_id=self.cycle_id, probe="PROFILE",
+                          event=event, **public_profile(row))
+            result, sample = results.get(identity), samples.get(identity, {})
+            if result is not None:
+                record.update(profile_status="checked", trace_result="pass" if result["ok"] else "fail",
+                              trace_ms=result["delay"] if result["ok"] else "",
+                              error="" if result["ok"] else result.get("trace_error", "trace_failed"))
+            elif identity in self.excluded_profiles or all(manually_excluded(alias, excluded, excluded_ids)
+                                                          for alias in aliases):
+                record.update(profile_status="excluded", trace_result="not_run", error="manual_exclusion")
+            else:
+                reason = ("test_error" if identity in results else "not_checked" if identity in self.pool
+                          or not self.pool else "not_loaded_in_mihomo")
+                record.update(profile_status="unchecked", trace_result="not_run", error=reason)
+            speed = result.get("speed") if result else None
+            record.update(sample)
+            record.update(mbps=speed, speed_category=category(speed), speed_selected=int(identity in queued),
+                          speed_attempted=int("resource" in sample), speed_measured=int(speed is not None),
+                          speed_queue=queued.get(identity), transfer=sample.get("transfer", "not_run"),
+                          speed_error=sample.get("speed_error") or ("cycle_interrupted" if identity in queued
+                                      and identity not in samples else "not_selected" if result and result["ok"]
+                                      and identity not in queued else ""),
+                          rank=ranks.get(identity), role=("ACTIVE" if identity == selected else
+                              roles.get(row["name"], "OTHER") if selected else ""))
+            records.append(record)
+        persist_records(records)
+
+    def night_metrics(self, results, samples, plan, limit, priority, invalid, selected, duration):
+        providers = {spec["provider"]: {
+            "received": 0, "fresh": 0, "cached": 0, "missing": 0, "checked": 0, "working": 0,
+            "speed": dict.fromkeys(CLASSES, 0),
+        } for spec in self.specs}
+        for spec in self.specs:
+            key = spec["id"]
+            metrics = providers[spec["provider"]]
+            _, origin = self.refresh_report.get(key, ("error", "missing"))
+            metrics[origin] += 1
+            metrics["received"] += self.caches.get(key, {}).get("total", 0)
+        for identity, result in results.items():
+            if result is None:
+                continue
+            metrics = providers[self.pool[identity]["provider"]]
+            metrics["checked"] += 1
+            if result["ok"]:
+                metrics["working"] += 1
+                metrics["speed"][category(result["speed"])] += 1
+        active = self.pool[selected]
+        reserve_providers = {row["name"]: row["provider"] for row in self.pool.values()
+                             if row["name"] in self.reserves}
+        reserves = Counter(reserve_providers.get(name, "—") for name in self.reserves)
+        return {
+            "finished": datetime.now(MSK).strftime("%d.%m.%Y %H:%M МСК"),
+            "providers": providers, "limit": limit, "priority": priority, "invalid_priority": invalid,
+            "planned": len(plan), "attempted": sum("resource" in sample for sample in samples.values()),
+            "measured": sum(results[identity].get("speed") is not None for identity in plan),
+            "bytes": sum(sample.get("bytes_received", 0) for sample in samples.values()),
+            "duration": round(duration), "reserves": dict(reserves),
+            "active": {"provider": active["provider"], "name": public_profile(active).get("profile_name", ""),
+                       "speed": results[selected]["speed"], "delay": results[selected]["delay"]},
+        }
 
     def summarize_speed(self, plan, results, priority, invalid):
         policy = ", ".join(f"{provider}:{quota}" for provider, quota in priority.items()) or "прежний отбор"
@@ -740,7 +1127,8 @@ class Optimizer:
             self.remember(identity, result)
         return result
 
-    def refill(self, active, working, *, emergency=False, cached_only=False):
+    def refill(self, active, working, *, emergency=False, cached_only=False,
+               initiator="WATCHDOG", switch_reason="active_trace_failed"):
         now = int(time.time())
         pending = self.state.setdefault("pending", {})
         due = now - self.state.get("last_search", 0) >= HOUR
@@ -753,7 +1141,8 @@ class Optimizer:
         def accept(name):
             nonlocal active, working
             if not working:
-                if not self.switch(name, active):
+                reason = "manual_cached_switch" if cached_only else switch_reason
+                if not self.switch(name, active, initiator, reason):
                     return False
                 notify("--notify-switch", server_id(active), server_id(name), "ChatGPT Trace")
                 active, working = name, True
@@ -841,13 +1230,15 @@ class Optimizer:
         self.reserves[:] = [name for name in self.reserves
                             if name != active and name in self.members and allowed(name)]
         now = int(time.time())
-        active_ok = allowed(active) and trace(self.config["PROXY_URL"])[0] and self.api.current() == identifier
+        active_allowed = allowed(active)
+        switch_reason = "active_trace_failed" if active_allowed else "manual_exclusion"
+        active_ok = active_allowed and trace(self.config["PROXY_URL"])[0] and self.api.current() == identifier
         if not active_ok and mode == "normal":
             time.sleep(2)
             active_ok = allowed(active) and trace(self.config["PROXY_URL"])[0] and self.api.current() == identifier
         if mode == "--switch-cached":
             with self.restore_test():
-                switched = self.refill(active, False, cached_only=True)
+                switched = self.refill(active, False, cached_only=True, initiator="TELEGRAM")
             self.save()
             if switched:
                 new = self.api.current()
@@ -873,7 +1264,9 @@ class Optimizer:
 
         if emergency:
             with self.restore_test():
-                active_ok = self.refill(active, False, emergency=True)
+                active_ok = self.refill(active, False, emergency=True,
+                                        initiator="TELEGRAM" if mode == "--reselect" else "WATCHDOG",
+                                        switch_reason=switch_reason)
             active = server_name(self.api.current())
         if refresh_due:
             self.refresh()
@@ -887,7 +1280,9 @@ class Optimizer:
                         self.state["last_search"] = 0
                 self.state["last_reserve_check"] = now
             if active_ok or self.state.get("pending"):
-                active_ok = self.refill(active, active_ok, emergency=not active_ok)
+                active_ok = self.refill(active, active_ok, emergency=not active_ok,
+                                        initiator="TELEGRAM" if mode == "--reselect" else "WATCHDOG",
+                                        switch_reason=switch_reason)
         self.save()
         return 0 if active_ok else 1
 
@@ -1003,7 +1398,7 @@ def main(arguments):
             if versions:
                 details.append("Стабильные версии компонентов\n" + versions)
         if ok:
-            notify("--notify-nightly", retained=retained, details="\n\n".join(details))
+            notify("--notify-nightly", retained=retained, details="\n\n".join(details), report=optimizer.night_report)
         else:
             notify("--notify-nightly-error",
                    failure or "Нет рабочих серверов. Рабочая конфигурация и подписка Home сохранены.",

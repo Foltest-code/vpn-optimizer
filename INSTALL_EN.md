@@ -1,10 +1,8 @@
-# Install VPN Optimizer 3.1.5
+# Install VPN Optimizer 3.1.6
 
-## Upgrade to 3.1.5
+## Upgrade to 3.1.6
 
-From 3.1.4, update `/opt/etc/telegram-vpn-bot/bot.py` and
-`/opt/lib/vpn-optimizer/versions.py`. Restart the Telegram bot once if its code
-changed. Verify with `/opt/bin/vpn-optimize.sh --version`.
+From 3.1.5, make a verified backup of the config, shared CSV, and files being replaced. Between runs, update `common.py`, `multi.py`, `versions.py`, and `/opt/etc/telegram-vpn-bot/bot.py`. Restart the Telegram bot and check `/opt/bin/vpn-optimize.sh --version`. The watchdog loads the new code on its next check. Any external writer must use the shared lock and write fields in the current CSV header order. Wait for the scheduled nightly run.
 
 ## Upgrade to 3.1.4
 
@@ -17,22 +15,15 @@ next check.
 
 ### Provider speed-test quotas
 
-On Home, add `SPEED_PROVIDER_PRIORITY="premier:5,xeovo:3"` to
-`/opt/etc/vpn-optimizer.conf`. Each router has its own setting. Edit the
-order and numbers in this line and keep the file mode at `0600`. The next
-full cycle reads the policy at startup. Names match the manifest's `provider`
-field case-insensitively. `premier` is an alias for `PremierVPN`. Use positive
-integer quotas that sum to at most 12. Remove or comment out the line to use
-the previous selection. Invalid values log a diagnostic and use the previous
-selection.
+`SPEED_TEST_LIMIT=0` queues every unique candidate that passed Trace. A positive integer limits the queue. Missing or invalid settings use 12, with invalid values logged. Home uses `SPEED_TEST_LIMIT=0` and `SPEED_PROVIDER_PRIORITY="premier:5,xeovo:3"`. Michura keeps its limit of 12 by omitting the new setting.
 
-The cycle queues the fastest working profiles by latency for each listed
-provider in order. Any remaining slots up to the limit of 12 are filled
-by latency from the remaining profiles. For a configured policy, measurements
-run concurrently in the existing TEST slots. The Telegram report includes the
-policy and candidate counts. The latest `speed-cache.meta` records outcomes by
-provider, and `provider-stats.csv` continues to collect history. Wait for the
-scheduled nightly run.
+Provider quotas start the queue with each provider's lowest-latency candidates. A positive limit bounds the sum of quotas. Remaining slots are filled by latency. Invalid quotas fall back to the default ordering within the effective limit. With a limit of zero, every remaining working candidate is queued. The nightly run keeps parallel Trace checks and measures speed sequentially using the Cloudflare 5 MiB download with a 10-second timeout. Maintenance and daytime checks use their existing limits.
+
+### CSV history
+
+The shared `provider-stats.csv` holds `NIGHTLY` aggregates, `NIGHTLY_DETAIL` per-profile records and work-selector `SWITCH` events. The temporary experiment uses `EXPERIMENT` and `EXPERIMENT_DIRECT`. Filter `record_type=NIGHTLY` and `source=TOTAL` for per-provider aggregates. Take duration once per `cycle_id` and use `NIGHTLY_DETAIL` for per-profile results. Speed Test byte counts are HTTP payload. New columns are appended after the existing fields.
+
+Home stores history on USB. `HISTORICAL_STATS=0`, used by Michura, skips all three Optimizer history record types while keeping the existing operational caches.
 
 ## Upgrade to 3.1.3
 

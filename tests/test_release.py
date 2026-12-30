@@ -238,13 +238,30 @@ print(epoch if sys.argv[1]=='+%s' else time.strftime(sys.argv[1][1:],time.localt
         bot.update(MULTI=True, get_members=lambda: {},
                    read_speed_cache=lambda: [
                        {'tag': 'a', 'delay': 1, 'speed': 25, 'class': 'GOOD', 'selected': True}],
-                   read_key_values=lambda _: {'version': '3.1.5', 'refresh': 'cached',
+                   read_key_values=lambda _: {'version': '3.1.6', 'refresh': 'cached',
                                                'speed_policy': 'PremierVPN:5, Xeovo:3',
                                                'speed_by_provider': 'PremierVPN: 5, Xeovo: 7'})
         report = bot['speedcache_report_html']('test')
         self.assertIn('Квоты Speed: PremierVPN:5, Xeovo:3 · кандидаты: PremierVPN: 5, Xeovo: 7', report)
         self.assertIn('Подписка: cached', report)
         self.assertIn('Рабочих:', report)
+        fixture = {
+            "finished": "31.12.2026 03:14 МСК", "limit": 0, "priority": {"PremierVPN": 5},
+            "invalid_priority": False, "planned": 3, "attempted": 3, "measured": 2,
+            "bytes": 6291456, "duration": 872, "reserves": {"Xeovo": 1},
+            "providers": {"PremierVPN": {"received": 93, "fresh": 1, "cached": 0, "missing": 0,
+                                          "checked": 92, "working": 3,
+                                          "speed": {"GOOD": 1, "RESERVE": 0, "SLOW": 1, "UNMEASURED": 1}}},
+            "active": {"provider": "PremierVPN", "name": "Denmark <XHTTP>", "speed": 37.75, "delay": 412},
+        }
+        night = bot["nightly_report_html"](fixture)
+        for line in ("3/92 (3%)", "Speed Test — все рабочие", "🟢 1  🟡 0  🔴 1  ⚪ 1",
+                     "Denmark &lt;XHTTP&gt;", "запущено — 3 · со скоростью — 2",
+                     "6,0 МиБ", "14 мин 32 с"):
+            self.assertIn(line, night)
+        limited = bot["nightly_report_html"](dict(fixture, limit=16))
+        self.assertIn("до 16 кандидатов", limited)
+        self.assertIn("Квоты · PremierVPN 5", limited)
 
     def test_night_selects_working_slow_candidate_when_latency_and_speed_are_missing(self):
         self.clock(1767312000)
