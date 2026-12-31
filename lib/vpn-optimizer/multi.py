@@ -330,6 +330,22 @@ def speed_test_limit(raw):
     return SPEED_LIMIT
 
 
+def active_provider_priority(raw, specs):
+    raw = (raw or "").strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] == '"':
+        raw = raw[1:-1].strip()
+    if not raw:
+        return ()
+    names = {spec["provider"].lower(): spec["provider"] for spec in specs}
+    if "premiervpn" in names:
+        names.setdefault("premier", names["premiervpn"])
+    order = tuple(names.get(key.strip().lower()) for key in raw.split(","))
+    if None in order or len(order) != len(set(order)):
+        log("ACTIVE_PROVIDER_PRIORITY: invalid provider list; using default selection")
+        return ()
+    return order
+
+
 def speed_provider_priority(raw, specs, limit=SPEED_LIMIT):
     if raw is None:
         return {}
@@ -516,12 +532,15 @@ def stamp_msk(epoch):
 
 
 class Optimizer:
+    active_priority = ()
+
     def __init__(self, config, specs):
         self.config = config
         self.historical_stats = config.get("HISTORICAL_STATS", "1") == "1"
         self.diagnostic_logging = config.get("DIAGNOSTIC_LOGGING", "1") == "1"
         self.api = Mihomo(config)
         self.specs = specs
+        self.active_priority = active_provider_priority(config.get("ACTIVE_PROVIDER_PRIORITY"), specs)
         self.slots = test_slots(config)
         self.caches = {spec["id"]: load_json(cache_path(spec), {}) for spec in specs}
         self.state = load_json(HISTORY, {})
@@ -876,6 +895,55 @@ class Optimizer:
 
         return check
 
+    def priority_candidates(self, ids, outcomes):
+        # Selection only. Keep the measurement queue, reported ranks and catalog intact.
+        priority = {provider: index for index, provider in enumerate(self.active_priority)}
+
+        def key(identity):
+            outcome = outcomes[identity]
+            fast = category(outcome.get("speed")) in ("GOOD", "RESERVE")
+            provider = self.pool[identity]["provider"]
+            return (not fast, priority.get(provider, len(priority)) if fast else 0,
+                    *quality(outcome), identity)
+        return sorted(ids, key=key)
+
+    def preferred_now(self, current):
+        # Explicit one-shot activation. Never replace a live fallback by an unmeasured node.
+        if not self.active_priority:
+            return 2
+        preferred = self.active_priority[0]
+        eligible = {row["name"] for row in self.pool.values()}
+        if (self.members.get(current, {}).get("provider") == preferred
+                and current in eligible and trace(self.config["PROXY_URL"])[0]):
+            print("PRIORITY_ALREADY_ACTIVE")
+            return 0
+        ids = [i for i in self.order(current) if self.pool[i]["provider"] == preferred
+               and self.history.get(i, {}).get("ok")
+               and category(self.history[i].get("speed")) in ("GOOD", "RESERVE")]
+        with self.restore_test():
+            for identity in self.priority_candidates(ids, self.history):
+                name = self.pool[identity]["name"]
+                result = self.check(name, self.slots[0])
+                if not result or not result["ok"]:
+                    continue
+                if self.api.current() != server_id(current):
+                    raise RuntimeError("Work selector changed")
+                if not self.switch(name, current, "OPTIMIZER", "activate_priority"):
+                    continue
+                if name in self.reserves:
+                    self.reserves.remove(name)
+                    if current in eligible:
+                        previous = self.reserve_outcome(current)
+                        if previous and previous["ok"] and current not in self.reserves:
+                            self.reserves.append(current)
+                    self.state["last_search"] = 0
+                self.state.pop("priority_failed", None)
+                self.save()
+                print("PRIORITY_ACTIVATED")
+                return 0
+        print("PRIORITY_NO_ELIGIBLE_PROFILE")
+        return 3
+
     def optimize(self, mode, started, date):
         full = mode != "--recheck"
         beginning = time.monotonic()
@@ -899,6 +967,15 @@ class Optimizer:
             with self.restore_test():
                 if full:
                     self.check_all(results, checkpoint)
+                    # A failed TEST probe alone must not end a healthy preferred session.
+                    if self.active_priority and self.api.current() == server_id(origin):
+                        active_id = next((i for i, row in self.pool.items() if row["name"] == origin
+                                          and row["provider"] == self.active_priority[0]), None)
+                        if active_id is not None and not (results.get(active_id) or {}).get("ok"):
+                            ok, delay = trace(self.config["PROXY_URL"])
+                            if ok:
+                                results[active_id] = {"ok": True, "delay": delay,
+                                                      "speed": None, "at": int(time.time())}
                 else:
                     ordered = sorted((identity for identity in self.pool if identity in self.history
                                       and self.history[identity]["ok"]),
@@ -925,7 +1002,16 @@ class Optimizer:
             if any(result is None for result in results.values()) and full:
                 log("some candidates were unverified due to TEST/API errors")
             initiator = "NIGHTLY" if mode == "normal" else "TELEGRAM" if mode == "--recheck" else "OPTIMIZER"
-            selected = next((identity for identity in ranked if self.switch(
+            selection = ranked
+            if full and self.active_priority:
+                selection = self.priority_candidates(ranked, results)
+                # A session on the first provider survives a slow or missing speed sample.
+                sticky = next((i for i in selection if self.pool[i]["name"] == origin
+                               and self.pool[i]["provider"] == self.active_priority[0]), None)
+                if sticky is not None:
+                    selection.remove(sticky)
+                    selection.insert(0, sticky)
+            selected = next((identity for identity in selection if self.switch(
                 self.pool[identity]["name"], origin, initiator, run_kind)), None)
             if selected is None:
                 self.save()
@@ -934,6 +1020,7 @@ class Optimizer:
             backups = reserve_pool(ranked, selected, provenance)
             if full:
                 self.reserves[:] = [self.pool[identity]["name"] for identity in backups]
+                self.state.pop("priority_failed", None)
                 self.state["last_reserve_check"] = int(time.time())
                 self.state["last_search"] = int(time.time())
                 self.state.pop("refill_tried", None)
@@ -1120,12 +1207,33 @@ class Optimizer:
 
     def reserve_outcome(self, name):
         result = self.check(name, self.slots[0])
+        self.keep_probe(name, result)
+        return result
+
+    def keep_probe(self, name, result):
         identity = self.members.get(name, {}).get("id")
         if result and identity in self.pool:
             if result["ok"]:
                 result["speed"] = self.history.get(identity, {}).get("speed")
             self.remember(identity, result)
-        return result
+
+    def probe_alternatives(self, names, emergency):
+        if not (emergency and self.active_priority):
+            for name in names:
+                yield name, self.reserve_outcome(name)
+            return
+        # Probe up to four TEST listeners at a time; only the main thread may
+        # select WORK, update history or touch the reserve list. Keep rank order.
+        width = len(self.slots)
+        with ThreadPoolExecutor(max_workers=width) as executor:
+            for start in range(0, len(names), width):
+                batch = names[start:start + width]
+                tasks = [executor.submit(self.check, name, slot)
+                         for name, slot in zip(batch, self.slots)]
+                for name, task in zip(batch, tasks):
+                    result = task.result()
+                    self.keep_probe(name, result)
+                    yield name, result
 
     def refill(self, active, working, *, emergency=False, cached_only=False,
                initiator="WATCHDOG", switch_reason="active_trace_failed"):
@@ -1153,16 +1261,30 @@ class Optimizer:
             return True
 
         if not working:
-            # A reserve must pass a trace through TEST before the work selector is changed.
+            # A candidate must pass a trace through TEST before the work selector is changed.
             alternatives = list(self.reserves)
+            if self.active_priority and emergency and not cached_only:
+                # A working secondary is not preempted by hourly refills. On actual
+                # failure look beyond the three reserves and avoid bouncing back.
+                failed = set(self.state.get("priority_failed", []))
+                current_id = self.members.get(active, {}).get("id")
+                if current_id:
+                    failed.add(current_id)
+                self.state["priority_failed"] = sorted(failed.intersection(self.pool))
+                known = [i for i in plan if self.history.get(i, {}).get("ok")
+                         and category(self.history[i].get("speed")) in ("GOOD", "RESERVE")]
+                ordered = self.priority_candidates(known, self.history)
+                # Previously failed active sessions may only be retried as a last resort.
+                ordered.sort(key=lambda i: i in failed)
+                names = [self.pool[i]["name"] for i in ordered]
+                alternatives = list(dict.fromkeys([*names, *alternatives]))
             if cached_only:
                 alternatives = [self.pool[item]["name"] for item in plan if self.history.get(item, {}).get("ok")]
                 alternatives = list(dict.fromkeys([*alternatives, *self.reserves]))
                 alternatives.sort(key=lambda name:
                                   quality(self.history.get(self.members.get(name, {}).get("id"), {})))
-            for name in alternatives:
+            for name, result in self.probe_alternatives(alternatives, emergency and not cached_only):
                 tested.add(name)
-                result = self.reserve_outcome(name)
                 if result and result["ok"] and accept(name):
                     break
                 if name in self.reserves and result and not result["ok"]:
@@ -1205,6 +1327,8 @@ class Optimizer:
         self.load_pool()
         identifier = self.api.current()
         active = server_name(identifier)
+        if mode == "--activate-priority":
+            return self.preferred_now(active)
         if mode == "--speed-current":
             speeds = [download_speed(self.config["PROXY_URL"]) for _ in range(3)]
             values = sorted(value for value in speeds if value is not None)
@@ -1340,7 +1464,7 @@ def main(arguments):
     mode = args[0] if args else "normal"
     if (command not in ("optimize", "watchdog") or len(args) > 1 or mode not in {
         "optimize": ("normal", "--force", "--recheck", "--refresh"),
-        "watchdog": ("normal", "--reselect", "--speed-current", "--switch-cached", "--deep-check"),
+        "watchdog": ("normal", "--reselect", "--speed-current", "--switch-cached", "--deep-check", "--activate-priority"),
     }[command]):
         return 2
     config = load_config()
@@ -1352,7 +1476,7 @@ def main(arguments):
     failure = None
     with ExitStack() as stack:
         wait = 0 if mode in ("normal", "--refresh") else 60
-        if command == "optimize":
+        if command == "optimize" or mode == "--activate-priority":
             stack.enter_context(lock(LOCKS[0]))
         stack.enter_context(lock(LOCKS[1], wait))
         optimizer = Optimizer(config, sources())

@@ -27,3 +27,10 @@ DIAGNOSTIC_LOGGING=1
 # Optional quotas in queue order. A positive limit bounds the sum of quotas.
 # Home policy (PremierVPN, then Xeovo). Omit to use the previous selection.
 # SPEED_PROVIDER_PRIORITY="premier:5,xeovo:3"
+# Optional work selector priority, independent of speed-test quotas.
+# New sessions prefer GOOD / RESERVE in this order; slow or unmeasured
+# candidates remain an emergency fallback. A healthy first-provider session
+# survives nightly speed changes. Remove this key for the standard policy.
+# ACTIVE_PROVIDER_PRIORITY="premier,xeovo"
+# Apply immediately from the last results, without a full optimization:
+# /opt/bin/python3 -B /opt/lib/vpn-optimizer/multi.py watchdog --activate-priority
