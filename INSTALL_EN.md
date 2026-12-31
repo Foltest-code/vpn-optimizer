@@ -1,4 +1,12 @@
-# Install VPN Optimizer 3.1.6
+# Install VPN Optimizer 3.1.7
+
+## Upgrade to 3.1.7
+
+From 3.1.6, back up the config and files being replaced. Update `common.py`, `multi.py`, `versions.py` and `/opt/etc/telegram-vpn-bot/bot.py`. Restart the Telegram bot and verify with `/opt/bin/vpn-optimize.sh --version`. The watchdog loads the code on its next check.
+
+Home uses `ACTIVE_PROVIDER_PRIORITY="premier,xeovo"`. GOOD and RESERVE profiles from the first provider precede GOOD and RESERVE profiles from the second. SLOW and UNMEASURED come last. The nightly cycle keeps a healthy active PremierVPN profile at any measured speed. Failover checks eligible candidates beyond the reserve list. Routine reserve refills keep a healthy active Xeovo connection.
+
+Run `/opt/bin/python3 -B /opt/lib/vpn-optimizer/multi.py watchdog --activate-priority` to activate a preferred profile from the saved nightly history. The command checks each candidate through TEST, then validates Trace and a 64 KiB download through the work selector. A failed validation restores the previous selector. Comment out the setting to restore the default selection policy.
 
 ## Upgrade to 3.1.6
 

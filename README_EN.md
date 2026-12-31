@@ -1,4 +1,4 @@
-# VPN Optimizer 3.1.6
+# VPN Optimizer 3.1.7
 
 **English** · [Русский](README_RU.md)
 
@@ -14,6 +14,6 @@ In an authorized private chat, `/refresh` updates all configured sources and rep
 
 The nightly report distinguishes source failures from optimization failures and includes the last successful refresh time and cache age when known. Once per night, Optimizer checks for stable XKeen and Mihomo releases and reports available updates or check failures. Third-party components are installed manually.
 
-[Upgrade to 3.1.6](INSTALL_EN.md#upgrade-to-316) · [Google Relay source](google-relay/README.md)
+[Upgrade to 3.1.7](INSTALL_EN.md#upgrade-to-317) · [Google Relay source](google-relay/README.md)
 
 [Home migration and rollback](INSTALL_EN.md#home-multi-provider-migration-in-31) · [MIT license](LICENSE)

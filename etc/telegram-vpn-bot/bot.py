@@ -575,7 +575,9 @@ def speedcache_report_html(title="VPN Optimizer — speed-cache"):
         "skipped": "без обновления (recheck)" if run_kind == "recheck" else "неизвестно",
     }.get(refresh, "неизвестно")
 
-    multi_report = MULTI and meta.get("version") in ("3.1", "3.1.1", "3.1.2", "3.1.3", "3.1.4", "3.1.5", "3.1.6")
+    multi_report = MULTI and meta.get("version") in (
+        "3.1", "3.1.1", "3.1.2", "3.1.3", "3.1.4", "3.1.5", "3.1.6", "3.1.7",
+    )
     if multi_report:
         refresh_text = refresh
     routing_text = "без изменений" if meta.get("routing") == "unchanged" else "—"
